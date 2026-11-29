@@ -42,11 +42,6 @@ const TICK: Duration = Duration::from_millis(250);
 /// backwards; a suspend long enough to swallow a phase has seconds of gap.
 const SUSPEND_GAP: Duration = Duration::from_secs(2);
 
-/// Frames drawn after the window maps before the compositor's answer about it
-/// is trusted. The surface is listed a beat later, and an idle window has no
-/// other reason to repaint.
-const MAP_FRAMES: u32 = 4;
-
 pub(crate) const SHOW_TOOLTIPS: bool = true;
 
 /// The window's minimum size, asked for when the window is created: the
@@ -236,16 +231,13 @@ pub struct MainWindow {
     /// The startup intent still has to be applied once the window is mapped
     /// (the compositor may not list it yet at construction).
     pending_topmost: bool,
-    /// The first frame is drawn before the compositor lists the surface, so
-    /// anything that asks the compositor about this window (the zoom control
-    /// asks whether it is floating) was answered too early — and an idle
-    /// window never repaints to ask again. Cleared on the first mapped frame,
-    /// which repaints once so the answer is correct.
-    settled_mapped: bool,
-    /// How many frames have been drawn since the window was mapped; the
-    /// compositor needs a beat before it lists the surface, so the floater
-    /// question is re-asked for this many frames.
-    map_frames: u32,
+    /// Whether the compositor says this window floats, or `None` where it has
+    /// not said (a surface is listed a beat after the frame that draws it).
+    /// Read on the tick, never in a render path: the probe spawns `hyprctl`.
+    floating: Option<bool>,
+    /// A retry frame was asked for while the compositor had not listed this
+    /// window yet.
+    zoom_retry: bool,
     /// The timer has run at least once since launch: until it has, the OS
     /// title is the idle one and never claims a paused session that was only
     /// ever the launch default.
@@ -336,8 +328,8 @@ impl MainWindow {
             bloom: None,
             topmost_taken: None,
             pending_topmost: mode == WindowMode::Mini,
-            settled_mapped: false,
-            map_frames: 0,
+            floating: None,
+            zoom_retry: false,
             has_run: launch.start,
         };
         // typing in the sound path applies at once to the live setting, but
@@ -494,9 +486,7 @@ impl MainWindow {
         // only decides who re-tiles, and a compositor without its own IPC would
         // otherwise keep the card's box around the dashboard.
         self.apply_topmost(window);
-        // the mode decides whether this surface is floating, so the answer the
-        // zoom control reads has to be taken again
-        shell::forget_floater_cache();
+        // the tick re-reads the floating state, so nothing to invalidate here
         let (width, height) = self.mode_size(mode);
         window.resize(gpui::size(px(width), px(height)));
         // Wayland treats the client's size request as a hint; where the
@@ -699,20 +689,20 @@ impl MainWindow {
         self.flush_sound_path();
         // the startup intent waits for the window to be mapped, so the
         // compositor lists it when the card asks to float and stay on top
-        // the first mapped frame settles every compositor question: the zoom
-        // control asks whether this window is floating, and the compositor has
-        // only just listed it, so one repaint replaces the pre-map answer
-        if !self.settled_mapped && window.is_visible() {
-            // The compositor lists a surface a beat after the frame that draws
-            // it: ask for a few more frames, then settle. Without this the one
-            // pre-map answer stands, and an idle window never repaints to
-            // correct it.
-            self.map_frames += 1;
-            shell::forget_floater_cache();
-            if self.map_frames >= MAP_FRAMES {
-                self.settled_mapped = true;
-            }
+        // Ask the compositor about this window on the tick, not in the render
+        // path: the probe spawns `hyprctl`, the title bar redraws far more
+        // often than the answer changes, and a surface is only listed a beat
+        // after the frame that draws it. `None` (not listed yet, or no
+        // Hyprland) keeps the last answer rather than overwriting it.
+        if let Some(floating) = shell::probe_window_floating()
+            && self.floating != Some(floating)
+        {
+            self.floating = Some(floating);
+            // `cx.notify` marks the entity; `window.refresh` is what actually
+            // schedules a frame for an idle window. Without it the title bar
+            // kept the pre-map answer forever.
             cx.notify();
+            window.refresh();
         }
         if self.pending_topmost && window.is_visible() {
             self.pending_topmost = false;
@@ -903,13 +893,13 @@ impl MainWindow {
             )
     }
 
-    fn render_titlebar(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // the platform's flag is not enough on Wayland — see the kit helper
         let maximized = shell::is_window_maximized(window, cx);
         // a floating Wayland surface has no maximize state, so the control is
         // not drawn where it could not act — see the kit helper. The mini card
         // is always floating, so it never shows one.
-        let zoom_available = shell::zoom_control_available(window);
+        let zoom_available = shell::zoom_control_in_render(window, &mut self.zoom_retry);
         shell::title_bar()
             .px(px(14.))
             // the whole bar drags; the window buttons occlude it from the
