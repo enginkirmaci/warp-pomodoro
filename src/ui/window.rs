@@ -29,7 +29,7 @@ use crate::state::{self, Writer};
 use crate::theme;
 use crate::timer::{Phase, Timer, Transition};
 use crate::ui::ring::RingState;
-use crate::ui::{tooltip_text, window_button, window_button_glyph};
+use crate::ui::{icon, tooltip_text};
 
 /// The countdown's tick: four times a second keeps a displayed second within a
 /// quarter second of the clock without a per-frame wall-clock read.
@@ -1010,38 +1010,45 @@ impl MainWindow {
                     )
                     // the family link lives with the window controls, so the
                     // brand cluster carries only this app's own mark
-                    .child(window_button_glyph(
+                    .child(shell::window_button(
                         "pomodoro-launch-station",
-                        theme::raised().into(),
                         "Open Warp Station",
                         SHOW_TOOLTIPS,
-                        |_, _, _| launch_sibling("warp-station"),
                         about::mark(about::AppId::Station, 16.).into_any_element(),
+                        |_, _, _| launch_sibling("warp-station"),
                     ))
-                    .child(window_button(
+                    .child(shell::window_button(
                         "pomodoro-collapse",
-                        "icons/icon-collapse.svg",
-                        theme::raised().into(),
                         "Mini screen",
                         SHOW_TOOLTIPS,
+                        icon(
+                            "icons/icon-collapse.svg",
+                            px(theme::icon_medium()),
+                            theme::text_muted(),
+                        )
+                        .into_any_element(),
                         cx.listener(|this, _, window, cx| {
                             this.set_mode(WindowMode::Mini, window, cx)
                         }),
                     ))
-                    .child(window_button(
+                    .child(shell::window_button(
                         "pomodoro-minimize",
-                        "icons/icon-window-minimize.svg",
-                        theme::raised().into(),
                         "Minimize",
                         SHOW_TOOLTIPS,
+                        icon(
+                            "icons/icon-window-minimize.svg",
+                            px(theme::icon_medium()),
+                            theme::text_muted(),
+                        )
+                        .into_any_element(),
                         |_, window, _| window.minimize_window(),
                     ))
                     .when(zoom_available, |bar| {
-                        bar.child(window_button_glyph(
+                        bar.child(shell::window_button(
                             "pomodoro-zoom",
-                            theme::raised().into(),
                             shell::zoom_label(maximized),
                             SHOW_TOOLTIPS,
+                            shell::zoom_glyph(maximized, theme::text_muted()),
                             cx.listener(|_, _, window, cx| {
                                 window.zoom_window();
                                 // the compositor toggles asynchronously —
@@ -1049,15 +1056,17 @@ impl MainWindow {
                                 // glyph keeps up
                                 cx.notify();
                             }),
-                            shell::zoom_glyph(maximized, theme::text_muted()),
                         ))
                     })
-                    .child(window_button(
+                    .child(shell::window_close_button(
                         "pomodoro-close",
-                        "icons/icon-window-close.svg",
-                        theme::tint(theme::DANGER),
-                        "Close",
                         SHOW_TOOLTIPS,
+                        icon(
+                            "icons/icon-window-close.svg",
+                            px(theme::icon_medium()),
+                            theme::text_muted(),
+                        )
+                        .into_any_element(),
                         cx.listener(|this, _, window, cx| {
                             // closing is a save point: the paused snapshot and
                             // the endpoint cleanup land before the window goes
