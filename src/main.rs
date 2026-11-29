@@ -7,7 +7,7 @@
 
 use warp_pomodoro::settings::{Settings, WindowBox, WindowMode};
 use warp_pomodoro::ui::window::{Launch, MainWindow, launch_mode, min_window_size};
-use warp_pomodoro::{assets, ipc, logging, theme};
+use warp_pomodoro::{assets, instance, ipc, logging, theme};
 
 use gpui::prelude::*;
 use gpui::{App, Bounds, Pixels, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
@@ -42,6 +42,23 @@ fn main() {
     if ipc::try_forward() {
         return;
     }
+    // One timer per user. `try_forward` covers the normal second launch, but a
+    // running window whose door never bound has no endpoint to forward to, and
+    // a second writer would race the snapshot, the settings and the endpoint
+    // under the live one. The kernel releases the lock when the process ends.
+    let _instance = match instance::InstanceLock::acquire() {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            eprintln!("warp-pomodoro is already running; leaving its window alone.");
+            return;
+        }
+        // A filesystem error is not proof that the timer is free: booting
+        // anyway is exactly the two-writer race this lock exists to stop.
+        Err(err) => {
+            eprintln!("warp-pomodoro could not take its instance lock: {err}");
+            return;
+        }
+    };
     let _log_guard = logging::initialize();
     // crashes reach the rolling log
     let default_hook = std::panic::take_hook();
@@ -88,7 +105,9 @@ fn main() {
             // The minimum is fixed when the window is created (a Wayland
             // compositor from the first surface, Windows from
             // `WM_GETMINMAXINFO`) and this GPUI has no runtime setter, so it is
-            // the card's floor on every platform, whatever mode opens.
+            // the card's own box on every platform, whatever mode opens: the
+            // full window can shrink into the card, and the card can never be
+            // dragged smaller than the design it draws.
             let (min_w, min_h) = min_window_size();
             let min_size = size(px(min_w), px(min_h));
             let _ = gpui_kit::open_window(

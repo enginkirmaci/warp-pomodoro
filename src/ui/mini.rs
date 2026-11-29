@@ -108,6 +108,11 @@ impl MainWindow {
             ))
             .child(
                 div()
+                    // the card is a fixed design the window can be dragged
+                    // down to: a phase line longer than the text factor leaves
+                    // room for is clipped inside the rounded face instead of
+                    // spilling over its edge
+                    .overflow_hidden()
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -120,6 +125,7 @@ impl MainWindow {
                             .text_size(px(theme::scaled(theme::MINI_CLOCK)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text())
+                            .truncate()
                             .child(SharedString::from(clock_text(remaining))),
                     )
                     .child(
@@ -127,14 +133,15 @@ impl MainWindow {
                             .debug_selector(|| "mini-phase".into())
                             .text_size(px(theme::font_micro()))
                             .text_color(theme::text_dim())
-                            .whitespace_nowrap()
+                            .truncate()
                             .child(phase_line),
                     )
                     .child(
                         div()
+                            .debug_selector(|| "mini-next".into())
                             .text_size(px(theme::font_micro()))
                             .text_color(theme::text_muted())
-                            .whitespace_nowrap()
+                            .truncate()
                             .child(SharedString::from(format!("Next: {next_minutes} min"))),
                     ),
             )

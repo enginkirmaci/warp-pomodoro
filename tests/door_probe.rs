@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -25,11 +26,35 @@ fn connect(door: &Door) -> Client {
     Client::connect(door.port(), Duration::from_secs(2)).expect("the door is listening")
 }
 
+/// The snapshot slot the window's tick publishes into. A test that drives the
+/// fake tick fills it exactly as the real tick does, so `status` answers from
+/// the same place it does in the app.
+fn status_slot() -> ipc::StatusSnapshot {
+    Arc::new(Mutex::new(None))
+}
+
+/// The state a poll sees before any edge has been written: the door answers
+/// `status` from the slot, so a room with no snapshot answers `{}` rather than
+/// waiting for the tick.
+fn publish(timer: &Timer, status: &ipc::StatusSnapshot) {
+    let snapshot = timer.snapshot(&[], Local::now());
+    let value = serde_json::to_value(snapshot).expect("the snapshot serializes");
+    if let Ok(mut slot) = status.lock() {
+        *slot = Some(value);
+    }
+}
+
 /// A fake UI tick: owns the timer and answers each command with the snapshot,
 /// exactly like the window's tick does.
-fn fake_tick(commands: mpsc::Receiver<DoorCommand>) -> JoinHandle<Timer> {
+fn fake_tick(
+    commands: mpsc::Receiver<DoorCommand>,
+    status: ipc::StatusSnapshot,
+) -> JoinHandle<Timer> {
     std::thread::spawn(move || {
         let mut timer = Timer::new(&Settings::default());
+        // the app publishes on every edge; a fresh tick has one edge already
+        // behind it (the launch snapshot), so publish before serving
+        publish(&timer, &status);
         while let Ok(command) = commands.recv() {
             match command.kind {
                 CommandKind::Status => {}
@@ -43,6 +68,7 @@ fn fake_tick(commands: mpsc::Receiver<DoorCommand>) -> JoinHandle<Timer> {
                 }
             }
             let snapshot = timer.snapshot(&[], Local::now());
+            publish(&timer, &status);
             let _ = command.reply.send(Ok(
                 serde_json::to_value(snapshot).expect("the snapshot serializes")
             ));
@@ -55,7 +81,8 @@ fn fake_tick(commands: mpsc::Receiver<DoorCommand>) -> JoinHandle<Timer> {
 fn a_wrong_token_is_refused_while_ping_is_answered_locally() {
     let dir = scratch_dir("auth");
     let (sender, _commands) = mpsc::channel();
-    let door = Door::start_in(dir.clone(), sender).expect("the door binds");
+    let status = status_slot();
+    let door = Door::start_in(dir.clone(), sender, status).expect("the door binds");
 
     // the endpoint is published as the contract's pair
     assert_eq!(
@@ -97,12 +124,64 @@ fn a_wrong_token_is_refused_while_ping_is_answered_locally() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `status` must not wait for the UI tick. Warp Station gives up after 400 ms;
+/// a poll that relayed to the 250 ms frame made one slow frame read as "the
+/// timer is not running", and Station's Start then turned into a bare
+/// `--start` that the live instance answers with `focus`, so the session
+/// silently never began. Here there is no tick at all: the door must still
+/// answer the state it last published, and it must answer it immediately.
+#[test]
+fn status_is_answered_without_waking_the_ui_tick() {
+    let dir = scratch_dir("status-fast");
+    // no fake tick: nothing is draining the command channel, so a relayed
+    // `status` would block for ANSWER_TIMEOUT (60 s) and this test would hang
+    let (sender, _commands) = mpsc::channel();
+    let status = status_slot();
+    let door = Door::start_in(dir.clone(), sender, status.clone()).expect("the door binds");
+
+    let mut client = connect(&door);
+    client.authenticate(door.token()).expect("auth accepted");
+
+    // before any edge: an empty answer, not a block. The window publishes its
+    // launch snapshot, so this only covers the seam where a door exists with
+    // no publisher yet.
+    let began = std::time::Instant::now();
+    let empty: Value = client.request("status").expect("status answered");
+    assert!(
+        empty.get("phase").is_none(),
+        "no snapshot yet means no state, got {empty}"
+    );
+    assert!(
+        began.elapsed() < Duration::from_millis(200),
+        "a poll must not wait for a frame: took {:?}",
+        began.elapsed()
+    );
+
+    // once the tick has published an edge, the poll reads exactly that
+    let timer = Timer::new(&Settings::default());
+    publish(&timer, &status);
+    let began = std::time::Instant::now();
+    let fresh: Value = client.request("status").expect("status answered");
+    assert_eq!(fresh["phase"], "work");
+    assert_eq!(fresh["remaining_seconds"], 1500);
+    assert!(
+        began.elapsed() < Duration::from_millis(200),
+        "a published poll must answer from the slot: took {:?}",
+        began.elapsed()
+    );
+
+    drop(client);
+    drop(door);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn status_start_and_pause_round_trip_through_the_ui_tick() {
     let dir = scratch_dir("roundtrip");
     let (sender, commands) = mpsc::channel();
-    let door = Door::start_in(dir.clone(), sender).expect("the door binds");
-    let tick = fake_tick(commands);
+    let status = status_slot();
+    let door = Door::start_in(dir.clone(), sender, status.clone()).expect("the door binds");
+    let tick = fake_tick(commands, status.clone());
 
     let mut client = connect(&door);
     client.authenticate(door.token()).expect("auth accepted");

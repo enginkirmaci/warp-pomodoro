@@ -4,8 +4,10 @@
 //! file, and the unit tests here drive it a second at a time.
 //!
 //! Rules the rest of the app relies on:
-//! - a phase that reaches zero always advances (the tick hands it whole
-//!   seconds, so a busy or sleeping UI reports several transitions at once);
+//! - a phase that reaches zero always advances. The tick hands it whole
+//!   seconds, and the window reconciles the monotonic clock with the wall clock
+//!   before it does, so a busy window — and a laptop that was asleep through a
+//!   phase end — reports every transition it crossed in one call;
 //! - a completed work session is what increments the cycle, and the cycle's
 //!   Nth completion enters the long break — a skipped work session does not;
 //! - the long break closes the cycle: the next work phase starts a new count;

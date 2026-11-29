@@ -15,7 +15,8 @@ the modules and the binary is a thin bootstrap. The probes build the real
 - `src/main.rs` — the launch parser, startup order and the one window.
 - `src/timer.rs` — the headless state machine: phases, remaining time, the
   cycle counter, completion and skip rules, the snapshot and the day counts.
-  Display-free and I/O-free; its unit tests drive it a second at a time.
+  Display-free, I/O-free and clock-free; the UI tick owns both clocks and hands
+  it whole seconds, so its unit tests drive it a second at a time.
 - `src/settings.rs` — `~/.warp/pomodoro/settings.json` through the platform
   store: versioned snake_case, unknown keys preserved, clamped on load. Carries
   the window mode, each mode's saved box, the always-on-top intent and the
@@ -44,11 +45,16 @@ the modules and the binary is a thin bootstrap. The probes build the real
   not a heartbeat, and a running session costs zero writes between its edges.
 - `src/ipc.rs` — the door server (thread + `std::net` + `std::sync::mpsc` to
   the UI tick), the blocking `Client`, and `try_forward`.
+- `src/instance.rs` — the one-window lock: a `try_lock` on
+  `instance.lock` in the app folder, held for the process's life, so a second
+  timer cannot race the live one's `state.json`, settings and endpoint.
 - `src/notify.rs` — the phase-end desktop notification (`notify-send` on
   Linux, `tauri-winrt-notification` on Windows).
 - `src/ui/window.rs` — the titlebar, the rail, the 250 ms tick, the door
   command pump, the mode switch (full/mini), the window box tracking and the
-  frame driver.
+  frame driver. The tick reconciles the monotonic clock with the wall clock
+  (`TickClock`), so a suspend that outlived a phase reports its transitions
+  instead of waking frozen.
 - `src/ui/ring.rs` — the countdown ring: the arc maths (unit tested), the head
   dot and the bloom, painted through `PathBuilder` + `paint_path`.
 - `src/ui/mini.rs` — the mini card layout and its four controls.
@@ -67,6 +73,9 @@ warp-pomodoro [--start] [--version|-V]
   uses it instead of the door when the app is down.
 - `--version` / `-V` prints the family version line, first, before forwarding.
 - A second launch forwards `focus` and exits before logging or migration.
+- A launch that finds no live door but a held instance lock (the running
+  window's door failed to bind) exits with one sentence instead of opening a
+  second timer.
 - Unknown args are ignored so a stale desktop shortcut never blocks the
   window.
 
@@ -75,12 +84,18 @@ warp-pomodoro [--start] [--version|-V]
 - The window opens in `settings.window_mode` (the first run opens the full
   window) and remembers each mode's box; `WARP_POMODORO_MODE=full|mini`
   overrides the mode for one launch (the capture hook, read once).
-- The window is created with the **card's** minimum size on every platform,
-  not the full window's. The minimum is fixed at creation — Wayland from the
-  first surface, Windows from `WM_GETMINMAXINFO` — and this GPUI rev has no
-  runtime setter, so a full-window floor means a window opened in full mode can
-  never shrink into the card: it stays at 420×480 and the card draws in the
-  middle of a large empty box (the bug seen on Windows).
+- The window is created with the **card's own box** as its minimum size on
+  every platform, not the full window's and not a lower floor. The minimum is
+  fixed at creation — Wayland from the first surface, Windows from
+  `WM_GETMINMAXINFO` — and this GPUI rev has no runtime setter, so a
+  full-window floor means a window opened in full mode can never shrink into
+  the card: it stays at 420×480 and the card draws in the middle of a large
+  empty box (the bug seen on Windows). A floor *below* the card is the other
+  half: the card is a fixed design, so a smaller box shrinks the window under
+  it and its nowrap meta lines spill over the rounded edge. The card's own
+  `theme::card_size()` is the only value that is neither too big to collapse
+  nor too small to draw, and the two meta lines truncate with an ellipsis as a
+  second guard for a non-1 text factor.
 - The card is a fixed design, not a resizable panel: its box is
   `theme::card_size()` (the scaled `MINI_W`×`MINI_H`) both at launch and on a
   mode switch, and only *where* it sat is restored from the settings. A box
@@ -104,6 +119,14 @@ warp-pomodoro [--start] [--version|-V]
   while the window is hidden: a paused timer draws none, and a running one
   draws about one a second. The kit's `motion::reduced()` keeps the ring
   static (no bloom, no pulse).
+- The tick's clock is monotonic **plus** wall time (`TickClock`): `Instant` is
+  `CLOCK_MONOTONIC` on Linux and the performance counter on Windows, so neither
+  advances across a system suspend and a phase that ended asleep would wake
+  frozen. A wall delta more than `SUSPEND_GAP` (2 s) ahead of the monotonic one
+  is sleep (or a clock set forward) and is counted; everything else uses the
+  monotonic delta, so an NTP correction or a backwards clock cannot skip or
+  stall a phase. The suspend case is unit-tested here and the phase it closes
+  is covered by the timer's own test.
 
 ## Data and door contract
 
@@ -160,12 +183,17 @@ breakpoints resolve to `kits/`, not to a `~/.cargo/git/checkouts` copy.
 unaffected; delete the file to build against the tag again.
 
 - `src/timer.rs` unit tests cover the state machine, the cycle, skip/auto-start
-  rules and the day counts.
+  rules and the day counts; `ui/window.rs` adds the tick clock's suspend/drift
+  cases, the idle title and the key gate.
 - `tests/settings_probe.rs` — the versioned store, defaults, clamping,
   unknown-key preservation and one-time import, under a scratch HOME.
 - `tests/window_probe.rs` — the real window: the rail reaches History/Settings/
   About, Start flips to Pause and writes the snapshot, a step writes the
   settings file.
+- `tests/mini_probe.rs` — the card collapses, expands and remembers the mode.
+- `tests/keys_probe.rs` — a focused field keeps `Space`/`m` as typing, a typed
+  sound path is written on the tick (not per keystroke), and a fresh window's
+  OS title is the idle form.
 - `tests/door_probe.rs` — a wrong token is refused, `ping` answers locally, and
   status/start/pause/skip round-trip through a fake UI tick against the real
   server in a temp dir.

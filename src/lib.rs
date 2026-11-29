@@ -6,6 +6,7 @@
 pub mod assets;
 pub(crate) mod drag;
 pub mod history;
+pub mod instance;
 pub mod ipc;
 pub mod logging;
 pub mod notify;

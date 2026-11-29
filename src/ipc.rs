@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read as _, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use warpui_kit_platform::door::{self, ANSWER_TIMEOUT, MAX_LINE, token_matches};
@@ -40,6 +40,18 @@ pub mod cmd {
 
 /// The UI's answer to one door command.
 pub type Reply = Sender<Result<Value, String>>;
+
+/// The state the door answers `status` from without waking the UI.
+///
+/// `status` used to relay to the tick like the four verbs do, so its answer
+/// waited for the next 250 ms frame. Warp Station gives up after 400 ms and
+/// then reads the deliberately-stale `state.json`, so one slow frame made a
+/// running timer read as "not running" — and Station's Start then launched
+/// `--start`, which the live instance turns into `focus`, so the session
+/// silently never began. The tick publishes here on every state edge, and the
+/// door answers a poll from this snapshot, which is the same state it last
+/// wrote: a poll costs the UI nothing and cannot be late.
+pub type StatusSnapshot = Arc<Mutex<Option<Value>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandKind {
@@ -77,16 +89,21 @@ pub struct Door {
     dir: PathBuf,
     stop: Arc<AtomicBool>,
     accept: Option<std::thread::JoinHandle<()>>,
+    status: StatusSnapshot,
 }
 
 impl Door {
     /// Binds a loopback port and publishes port + token under `~/.warp/pomodoro`.
-    pub fn start(commands: Sender<DoorCommand>) -> anyhow::Result<Self> {
-        Self::start_in(AppPaths::config_dir(), commands)
+    pub fn start(commands: Sender<DoorCommand>, status: StatusSnapshot) -> anyhow::Result<Self> {
+        Self::start_in(AppPaths::config_dir(), commands, status)
     }
 
     /// Test seam for [`Door::start`]: the door publishes into `dir` instead.
-    pub fn start_in(dir: PathBuf, commands: Sender<DoorCommand>) -> anyhow::Result<Self> {
+    pub fn start_in(
+        dir: PathBuf,
+        commands: Sender<DoorCommand>,
+        status: StatusSnapshot,
+    ) -> anyhow::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
         let token = door::random_token();
@@ -108,7 +125,8 @@ impl Door {
             .spawn({
                 let stop = stop.clone();
                 let token = token.clone();
-                move || accept_loop(listener, token, commands, stop)
+                let status = status.clone();
+                move || accept_loop(listener, token, commands, status, stop)
             })?;
         Ok(Self {
             port,
@@ -116,6 +134,7 @@ impl Door {
             dir,
             stop,
             accept: Some(accept),
+            status,
         })
     }
 
@@ -125,6 +144,12 @@ impl Door {
 
     pub fn token(&self) -> &str {
         &self.token
+    }
+
+    /// The handle the UI tick publishes its snapshot into: the door answers
+    /// `status` from it, so a poll never waits for a frame.
+    pub fn status_handle(&self) -> StatusSnapshot {
+        self.status.clone()
     }
 }
 
@@ -253,6 +278,7 @@ fn accept_loop(
     listener: TcpListener,
     token: String,
     commands: Sender<DoorCommand>,
+    status: StatusSnapshot,
     stop: Arc<AtomicBool>,
 ) {
     for stream in listener.incoming() {
@@ -264,11 +290,12 @@ fn accept_loop(
         };
         let token = token.clone();
         let commands = commands.clone();
+        let status = status.clone();
         let stop = stop.clone();
         let _ = std::thread::Builder::new()
             .name("pomodoro-door-conn".into())
             .spawn(move || {
-                if let Err(err) = serve_connection(stream, &token, &commands, &stop) {
+                if let Err(err) = serve_connection(stream, &token, &commands, &status, &stop) {
                     tracing::debug!("door connection ended: {err}");
                 }
             });
@@ -279,6 +306,7 @@ fn serve_connection(
     stream: TcpStream,
     token: &str,
     commands: &Sender<DoorCommand>,
+    status: &StatusSnapshot,
     stop: &AtomicBool,
 ) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
@@ -344,7 +372,14 @@ fn serve_connection(
                 "version": crate::VERSION,
                 "pid": std::process::id(),
             })),
-            cmd::STATUS => relay(CommandKind::Status, commands),
+            // answered here, from the tick's last published snapshot: a poll
+            // must not wait for a frame, or Station's 400 ms budget turns one
+            // slow frame into "the timer is not running"
+            cmd::STATUS => Ok(status
+                .lock()
+                .ok()
+                .and_then(|snapshot| snapshot.clone())
+                .unwrap_or_else(|| json!({}))),
             cmd::START => relay(CommandKind::Start, commands),
             cmd::PAUSE => relay(CommandKind::Pause, commands),
             cmd::RESET => relay(CommandKind::Reset, commands),

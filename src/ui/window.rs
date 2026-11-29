@@ -17,7 +17,7 @@ use gpui::{
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use std::sync::mpsc::Receiver;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use warpui_kit_core::about;
 use warpui_kit_core::motion;
 use warpui_kit_core::shell;
@@ -35,14 +35,69 @@ use crate::ui::{tooltip_text, window_button, window_button_glyph};
 /// quarter second of the clock without a per-frame wall-clock read.
 const TICK: Duration = Duration::from_millis(250);
 
+/// How far the wall clock must run ahead of the monotonic one before a tick
+/// reads the difference as sleep rather than as clock drift. A tick that is
+/// merely late delays both readings by the same amount, and the wall clock's
+/// ordinary corrections (NTP, a person fixing the clock) are small or
+/// backwards; a suspend long enough to swallow a phase has seconds of gap.
+const SUSPEND_GAP: Duration = Duration::from_secs(2);
+
+/// Frames drawn after the window maps before the compositor's answer about it
+/// is trusted. The surface is listed a beat later, and an idle window has no
+/// other reason to repaint.
+const MAP_FRAMES: u32 = 4;
+
 pub(crate) const SHOW_TOOLTIPS: bool = true;
 
 /// The window's minimum size, asked for when the window is created: the
 /// platform fixes it then and cannot be told a smaller one later, so it is the
-/// card's floor rather than the full window's — otherwise a window opened in
-/// full mode can never shrink into the card.
+/// card's own box rather than a floor below it — otherwise a window opened in
+/// full mode can never shrink into the card, and a card-sized window can be
+/// dragged smaller than the fixed card it draws, whose nowrap lines then spill
+/// over the rounded edge.
 pub fn min_window_size() -> (f32, f32) {
-    (theme::scaled(300.), theme::scaled(92.))
+    theme::card_size()
+}
+
+/// The tick's clock: the monotonic reading is authoritative while the machine
+/// is awake, and the wall reading covers the sleep the monotonic clock cannot
+/// see. `Instant` is `CLOCK_MONOTONIC` on Linux and the performance counter on
+/// Windows, and neither advances across a system suspend, so a phase that ended
+/// while the laptop slept would wake frozen: no chime, no history entry, and a
+/// countdown still showing the phase the sleep already outlived.
+struct TickClock {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+impl TickClock {
+    fn new() -> Self {
+        Self::at(Instant::now(), SystemTime::now())
+    }
+
+    /// The same clock with both readings given: the unit tests set the pair a
+    /// suspend would produce instead of waiting out the sleep.
+    fn at(monotonic: Instant, wall: SystemTime) -> Self {
+        Self { monotonic, wall }
+    }
+
+    /// The countdown's time since the last sample: the monotonic delta, unless
+    /// the wall delta is larger by more than [`SUSPEND_GAP`], which only a
+    /// suspend produces. While the machine is awake the two advance together
+    /// and the monotonic reading stays authoritative, so a clock change cannot
+    /// skip a phase; a backwards wall clock (or one that moved less than the
+    /// gap) contributes nothing, so it cannot stall the countdown either.
+    fn elapsed(&mut self, monotonic: Instant, wall: SystemTime) -> Duration {
+        let monotonic_elapsed = monotonic.saturating_duration_since(self.monotonic);
+        let wall_elapsed = wall.duration_since(self.wall).unwrap_or(Duration::ZERO);
+        self.monotonic = monotonic;
+        self.wall = wall;
+        if wall_elapsed > monotonic_elapsed + SUSPEND_GAP {
+            wall_elapsed
+        } else {
+            monotonic_elapsed
+        }
+    }
 }
 
 /// The mode this launch opens in: the `WARP_POMODORO_MODE=full|mini` capture
@@ -140,16 +195,25 @@ pub struct MainWindow {
     /// The slider moved and the settings file has not caught up: the tick
     /// writes it, so a drag is not one write per pixel.
     volume_dirty: bool,
+    /// The sound-path field was typed into and the settings file has not
+    /// caught up: the tick writes it, so typing a path is not one write per
+    /// keystroke.
+    sound_path_dirty: bool,
     /// The Test button's last failure, cleared by a successful play.
     pub(crate) sound_test: Option<String>,
     writer: Writer,
     /// The door this window publishes; dropping it removes the endpoint files.
     door: Option<ipc::Door>,
+    /// Where the tick publishes the snapshot the door answers `status` from.
+    /// Held beside the door so a poll costs the UI nothing: see
+    /// [`ipc::StatusSnapshot`].
+    status: ipc::StatusSnapshot,
     commands: Receiver<DoorCommand>,
     page_focus: FocusHandle,
-    /// The tick's wall clock: whole seconds are handed to the timer so a busy
-    /// or suspended window reports every phase it crossed.
-    last_tick: Instant,
+    /// The tick's clock: whole seconds are handed to the timer so a busy window
+    /// reports every phase it crossed, and the reconciled monotonic/wall
+    /// reading is what makes a suspended one report them too.
+    clock: TickClock,
     fractional: Duration,
     /// The exit snapshot is writing: a last tick must not overwrite it.
     quitting: bool,
@@ -172,6 +236,20 @@ pub struct MainWindow {
     /// The startup intent still has to be applied once the window is mapped
     /// (the compositor may not list it yet at construction).
     pending_topmost: bool,
+    /// The first frame is drawn before the compositor lists the surface, so
+    /// anything that asks the compositor about this window (the zoom control
+    /// asks whether it is floating) was answered too early — and an idle
+    /// window never repaints to ask again. Cleared on the first mapped frame,
+    /// which repaints once so the answer is correct.
+    settled_mapped: bool,
+    /// How many frames have been drawn since the window was mapped; the
+    /// compositor needs a beat before it lists the surface, so the floater
+    /// question is re-asked for this many frames.
+    map_frames: u32,
+    /// The timer has run at least once since launch: until it has, the OS
+    /// title is the idle one and never claims a paused session that was only
+    /// ever the launch default.
+    has_run: bool,
 }
 
 impl MainWindow {
@@ -206,7 +284,8 @@ impl MainWindow {
             .and_then(|value| Section::from_key(value.trim()))
             .unwrap_or(Section::Timer);
         let (sender, commands) = std::sync::mpsc::channel();
-        let door = match ipc::Door::start(sender) {
+        let status: ipc::StatusSnapshot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let door = match ipc::Door::start(sender, status.clone()) {
             Ok(door) => Some(door),
             Err(err) => {
                 tracing::warn!("the door is unavailable, so station cannot drive the timer: {err}");
@@ -214,6 +293,12 @@ impl MainWindow {
             }
         };
         let snapshot = timer.snapshot(&history.sessions, Local::now());
+        // the launch state is an edge too: the door must be able to answer a
+        // poll from the first frame, before the tick has run once. Station's
+        // page is the client, and it opens by asking.
+        if let Ok(mut slot) = status.lock() {
+            *slot = Some(crate::state::snapshot_value(&snapshot));
+        }
         let mut this = Self {
             settings,
             history,
@@ -235,12 +320,14 @@ impl MainWindow {
             sound_path: sound_path.clone(),
             volume_slider: volume_slider.clone(),
             volume_dirty: false,
+            sound_path_dirty: false,
             sound_test: None,
             writer: Writer::new(),
             door,
+            status,
             commands,
             page_focus: cx.focus_handle(),
-            last_tick: Instant::now(),
+            clock: TickClock::new(),
             fractional: Duration::ZERO,
             quitting: false,
             titlebar_should_move: false,
@@ -249,14 +336,26 @@ impl MainWindow {
             bloom: None,
             topmost_taken: None,
             pending_topmost: mode == WindowMode::Mini,
+            settled_mapped: false,
+            map_frames: 0,
+            has_run: launch.start,
         };
-        // typing in the sound path applies at once, like every other setting
+        // typing in the sound path applies at once to the live setting, but
+        // the file waits for the tick (or the field losing focus): a path is
+        // typed a character at a time, and one write per keystroke is the cost
+        // the volume slider's flag above exists to avoid.
         cx.subscribe(&sound_path, |this, field, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.settings.sound_path = field.read(cx).value().to_string();
-                this.settings.save();
-                this.sound_test = None;
-                cx.notify();
+            match event {
+                InputEvent::Change => {
+                    this.settings.sound_path = field.read(cx).value().to_string();
+                    this.sound_path_dirty = true;
+                    this.sound_test = None;
+                    cx.notify();
+                }
+                // a field that closes with a pending write flushes it, so the
+                // last character is never lost to a closed Settings page
+                InputEvent::Blur => this.flush_sound_path(),
+                _ => {}
             }
         })
         .detach();
@@ -333,6 +432,9 @@ impl MainWindow {
 
     /// One user action: persist the moment and repaint.
     fn commit(&mut self, cx: &mut Context<Self>) {
+        // a pause on the same tick as its start must still count as "has run":
+        // the title only drops the paused form while nothing ever started
+        self.has_run |= self.timer.running();
         let snapshot = self.timer.snapshot(&self.history.sessions, Local::now());
         self.writer.write_now(&snapshot);
         cx.notify();
@@ -361,6 +463,15 @@ impl MainWindow {
         self.commit(cx);
     }
 
+    /// Writes a sound path the field finished typing and the file has not
+    /// caught up; a no-op when nothing is pending.
+    fn flush_sound_path(&mut self) {
+        if self.sound_path_dirty {
+            self.sound_path_dirty = false;
+            self.settings.save();
+        }
+    }
+
     /// Switches between the full dashboard and the mini card: save where the
     /// old layout sat, resize, and let the compositor know the new intent (the
     /// card floats; the pin follows the setting).
@@ -383,6 +494,9 @@ impl MainWindow {
         // only decides who re-tiles, and a compositor without its own IPC would
         // otherwise keep the card's box around the dashboard.
         self.apply_topmost(window);
+        // the mode decides whether this surface is floating, so the answer the
+        // zoom control reads has to be taken again
+        shell::forget_floater_cache();
         let (width, height) = self.mode_size(mode);
         window.resize(gpui::size(px(width), px(height)));
         // Wayland treats the client's size request as a hint; where the
@@ -531,8 +645,9 @@ impl MainWindow {
             return;
         }
         let now = Instant::now();
-        let elapsed = now.saturating_duration_since(self.last_tick);
-        self.last_tick = now;
+        // the reconciled reading: a suspend that ended a phase while the
+        // laptop slept shows up here as several seconds at once
+        let elapsed = self.clock.elapsed(now, SystemTime::now());
         let mut mutations = false;
         // a bloom that has run out draws nothing past its own length, so it is
         // dropped here rather than repainted away
@@ -557,6 +672,7 @@ impl MainWindow {
         }
 
         if self.timer.running() {
+            self.has_run = true;
             self.fractional += elapsed;
             let whole = self.fractional.as_secs();
             if whole > 0 {
@@ -579,11 +695,29 @@ impl MainWindow {
             self.volume_dirty = false;
             self.settings.save();
         }
+        // and the sound path a keystroke at a time is written the same way
+        self.flush_sound_path();
         // the startup intent waits for the window to be mapped, so the
         // compositor lists it when the card asks to float and stay on top
+        // the first mapped frame settles every compositor question: the zoom
+        // control asks whether this window is floating, and the compositor has
+        // only just listed it, so one repaint replaces the pre-map answer
+        if !self.settled_mapped && window.is_visible() {
+            // The compositor lists a surface a beat after the frame that draws
+            // it: ask for a few more frames, then settle. Without this the one
+            // pre-map answer stands, and an idle window never repaints to
+            // correct it.
+            self.map_frames += 1;
+            shell::forget_floater_cache();
+            if self.map_frames >= MAP_FRAMES {
+                self.settled_mapped = true;
+            }
+            cx.notify();
+        }
         if self.pending_topmost && window.is_visible() {
             self.pending_topmost = false;
             self.apply_topmost(window);
+
             // a saved mini opens the card, and the compositor's first frame
             // may have given it the tiled or default size: claim the box
             if self.mode == WindowMode::Mini {
@@ -600,6 +734,9 @@ impl MainWindow {
         if mutations {
             let snapshot = self.timer.snapshot(&self.history.sessions, Local::now());
             self.writer.maybe_write(&snapshot);
+            // the door answers a `status` poll from this, so the poll cannot
+            // be late and cannot disagree with the file the edge wrote
+            self.publish_status(&snapshot);
         }
         if mutations || shown_moved {
             cx.notify();
@@ -617,21 +754,28 @@ impl MainWindow {
     }
 
     /// What the OS title and the titlebar chip say: the phase and the clock
-    /// while a pass runs, `Paused mm:ss` while time sits on a paused clock,
-    /// nothing at idle — an idle title invents no work. The chip shows the
-    /// words only while a pass runs (paused is not work, so nothing spins for
-    /// it); the OS title keeps the paused state for the glance from another
-    /// window, which is exactly when the card is not there to say it.
+    /// while a pass runs, `Paused mm:ss` while time sits on a clock the user
+    /// actually stopped, nothing before the first start — an idle title
+    /// invents no work, and a window that has only ever shown the launch
+    /// default has no paused session to claim. The chip shows the words only
+    /// while a pass runs (paused is not work, so nothing spins for it); the OS
+    /// title keeps the paused state for the glance from another window, which
+    /// is exactly when the card is not there to say it.
     fn activity_word(&self) -> Option<String> {
-        if self.timer.running() {
-            let label = self.timer.phase().label();
-            Some(format!(
-                "{label} {}",
-                crate::ui::timer::clock_text(self.timer.remaining_seconds())
-            ))
-        } else {
-            let remaining = self.timer.remaining_seconds();
-            (remaining > 0).then(|| format!("Paused {}", crate::ui::timer::clock_text(remaining)))
+        activity_word(
+            self.timer.running(),
+            self.has_run,
+            self.timer.phase(),
+            self.timer.remaining_seconds(),
+        )
+    }
+
+    /// Publishes the snapshot the door answers a `status` poll from. Called
+    /// on every edge, i.e. exactly when the state file is written, so a poll
+    /// and the file can never disagree.
+    fn publish_status(&self, snapshot: &crate::timer::Snapshot) {
+        if let Ok(mut slot) = self.status.lock() {
+            *slot = Some(crate::state::snapshot_value(snapshot));
         }
     }
 
@@ -657,6 +801,10 @@ impl MainWindow {
                 return Ok(serde_json::json!({}));
             }
         }
+        // a door-driven start is a run like any other; the tick's own running
+        // branch would catch it, but a start-then-pause inside one tick would
+        // not, and the title must not fall back to the idle form after it
+        self.has_run |= self.timer.running();
         Ok(state::snapshot_value(
             &self.timer.snapshot(&self.history.sessions, Local::now()),
         ))
@@ -756,6 +904,12 @@ impl MainWindow {
     }
 
     fn render_titlebar(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        // the platform's flag is not enough on Wayland — see the kit helper
+        let maximized = shell::is_window_maximized(window, cx);
+        // a floating Wayland surface has no maximize state, so the control is
+        // not drawn where it could not act — see the kit helper. The mini card
+        // is always floating, so it never shows one.
+        let zoom_available = shell::zoom_control_available(window);
         shell::title_bar()
             .px(px(14.))
             // the whole bar drags; the window buttons occlude it from the
@@ -892,23 +1046,22 @@ impl MainWindow {
                         SHOW_TOOLTIPS,
                         |_, window, _| window.minimize_window(),
                     ))
-                    .child(window_button_glyph(
-                        "pomodoro-zoom",
-                        theme::raised().into(),
-                        if window.is_maximized() {
-                            "Restore"
-                        } else {
-                            "Maximize"
-                        },
-                        SHOW_TOOLTIPS,
-                        cx.listener(|_, _, window, cx| {
-                            window.zoom_window();
-                            // the compositor toggles asynchronously — nudge a
-                            // re-render so the maximize/restore glyph keeps up
-                            cx.notify();
-                        }),
-                        shell::zoom_glyph(window.is_maximized(), theme::text_muted()),
-                    ))
+                    .when(zoom_available, |bar| {
+                        bar.child(window_button_glyph(
+                            "pomodoro-zoom",
+                            theme::raised().into(),
+                            shell::zoom_label(maximized),
+                            SHOW_TOOLTIPS,
+                            cx.listener(|_, _, window, cx| {
+                                window.zoom_window();
+                                // the compositor toggles asynchronously —
+                                // nudge a re-render so the maximize/restore
+                                // glyph keeps up
+                                cx.notify();
+                            }),
+                            shell::zoom_glyph(maximized, theme::text_muted()),
+                        ))
+                    })
                     .child(window_button(
                         "pomodoro-close",
                         "icons/icon-window-close.svg",
@@ -942,6 +1095,35 @@ const MINI_SHORTCUTS: &[(&str, &str)] = &[
     ("Esc", "Expand back to the dashboard"),
 ];
 
+/// Whether the window's key handler should act on this keystroke, or leave it
+/// to the focused text surface. The handler is on the window root and runs on
+/// the way down, before an input acts on the same key, so a field with the
+/// keyboard keeps every character it types — `Space`, `m` and `p` included.
+/// A chord with a modifier stays global where the family expects it, and
+/// Ctrl+/ opens the sheet from a field because no field types it.
+fn shortcut_takes_key(in_field: bool, modifiers: &gpui::Modifiers, help_key: bool) -> bool {
+    if help_key && (modifiers.control || !in_field) {
+        return true;
+    }
+    !in_field && !(modifiers.control || modifiers.alt || modifiers.platform)
+}
+
+/// What the OS title and the titlebar chip say: the phase and the clock while
+/// a pass runs, `Paused mm:ss` once the timer has run and now sits paused,
+/// nothing before the first start — a fresh window has only the launch default
+/// on its clock, and an idle title invents no work.
+fn activity_word(running: bool, has_run: bool, phase: Phase, remaining: u32) -> Option<String> {
+    if running {
+        return Some(format!(
+            "{} {}",
+            phase.label(),
+            crate::ui::timer::clock_text(remaining)
+        ));
+    }
+    (has_run && remaining > 0)
+        .then(|| format!("Paused {}", crate::ui::timer::clock_text(remaining)))
+}
+
 /// The shared card's content: the two groups the window's handler answers to.
 fn shortcut_groups() -> Vec<warpui_kit_core::shortcuts::Group> {
     [("Timer", TIMER_SHORTCUTS), ("Mini screen", MINI_SHORTCUTS)]
@@ -961,7 +1143,9 @@ impl MainWindow {
     /// The window's plain-key shortcuts: `Space` on any screen, the mini card's
     /// own set, and the two help chords. The key handler sits on the window
     /// root, so an input that owns the keys keeps them (typing a space in
-    /// Settings stays typing).
+    /// Settings stays typing) — the plain keys are gated on `!in_field` for
+    /// exactly that reason, since the key arrives here before the input acts on
+    /// it and a space in a path would otherwise toggle the timer.
     fn handle_key(
         &mut self,
         event: &gpui::KeyDownEvent,
@@ -1001,12 +1185,15 @@ impl MainWindow {
             cx.stop_propagation();
             return;
         }
-        if help_key && (modifiers.control || !in_field) {
-            self.open_shortcuts(window, cx);
-            cx.stop_propagation();
+        // every plain key below would also be typing while a field has the
+        // keyboard: `Space` pausing, `m` collapsing the window and `p` pinning
+        // the card are all characters of a sound path
+        if !shortcut_takes_key(in_field, &modifiers, help_key) {
             return;
         }
-        if modifiers.control || modifiers.alt || modifiers.platform {
+        if help_key {
+            self.open_shortcuts(window, cx);
+            cx.stop_propagation();
             return;
         }
         match key {
@@ -1154,12 +1341,147 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_window_minimum_lets_the_card_shrink_to_its_design() {
+    fn the_window_minimum_is_the_card_itself() {
         let (min_w, min_h) = min_window_size();
         let (card_w, card_h) = theme::card_size();
+        assert_eq!(
+            (min_w, min_h),
+            (card_w, card_h),
+            "the platform's fixed floor is the card's own box: any lower and the \
+             card can be shrunk under its fixed design, any higher and a window \
+             opened in full mode can never collapse into the card"
+        );
+    }
+
+    #[test]
+    fn an_awake_tick_takes_the_monotonic_delta() {
+        let start = Instant::now();
+        let wall = SystemTime::now();
+        let mut clock = TickClock::at(start, wall);
+        assert_eq!(
+            clock.elapsed(
+                start + Duration::from_millis(250),
+                wall + Duration::from_millis(250)
+            ),
+            Duration::from_millis(250),
+            "a quarter second of awake time is a quarter second"
+        );
+    }
+
+    #[test]
+    fn a_suspend_is_counted_from_the_wall_clock() {
+        // the machine slept 20 minutes: the monotonic reading advanced by the
+        // tick that follows the wake-up, the wall clock by the sleep as well
+        let start = Instant::now();
+        let wall = SystemTime::now();
+        let mut clock = TickClock::at(start, wall);
+        assert_eq!(
+            clock.elapsed(
+                start + Duration::from_millis(250),
+                wall + Duration::from_secs(20 * 60) + Duration::from_millis(250),
+            ),
+            Duration::from_secs(20 * 60) + Duration::from_millis(250),
+            "a sleep the monotonic clock cannot see is the wall delta, so the \
+             phase that ended during it reports its transitions instead of \
+             waking frozen"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_clock_correction_does_not_move_the_countdown() {
+        // NTP (or a person) nudging the wall clock forward by a second while
+        // the window keeps ticking is not a sleep: the monotonic path stays
+        // authoritative, so the phase does not jump
+        let start = Instant::now();
+        let wall = SystemTime::now();
+        let mut clock = TickClock::at(start, wall);
+        assert_eq!(
+            clock.elapsed(
+                start + Duration::from_millis(250),
+                wall + Duration::from_secs(1) + Duration::from_millis(250),
+            ),
+            Duration::from_millis(250),
+            "only a gap that is not the wall clock's ordinary drift counts as sleep"
+        );
+    }
+
+    #[test]
+    fn a_backwards_wall_clock_does_not_stall_the_countdown() {
+        let start = Instant::now();
+        let mut clock = TickClock::at(start, SystemTime::now());
+        // the wall clock went back a minute; the monotonic reading still moved
+        let wall = SystemTime::now() - Duration::from_secs(60);
+        assert_eq!(
+            clock.elapsed(start + Duration::from_secs(1), wall),
+            Duration::from_secs(1),
+            "a backwards wall clock contributes nothing and the monotonic \
+             countdown keeps running"
+        );
+    }
+
+    #[test]
+    fn a_tick_after_a_suspend_reports_the_phase_the_sleep_outlived() {
+        // end to end: the window slept through the whole 25-minute work phase
+        // and a little more, so the reconciled tick hands the timer enough
+        // whole seconds to close the phase — the transition that fires the
+        // chime and the history entry — instead of the frozen phase the
+        // monotonic clock alone would report
+        let mut timer = Timer::new(&Settings::default());
+        timer.start();
+        let start = Instant::now();
+        let wall = SystemTime::now();
+        let mut clock = TickClock::at(start, wall);
+        let elapsed = clock.elapsed(
+            start + Duration::from_millis(250),
+            wall + Duration::from_secs(26 * 60) + Duration::from_millis(250),
+        );
+        let transitions = timer.advance(elapsed.as_secs());
+        assert_eq!(transitions.len(), 1, "the phase end the sleep outlived");
+        assert_eq!(transitions[0].ended, Phase::Work);
+        assert_eq!(transitions[0].seconds, 1500);
+        assert_eq!(timer.phase(), Phase::ShortBreak);
+    }
+
+    #[test]
+    fn a_field_with_the_keyboard_keeps_its_plain_keys() {
+        let plain = gpui::Modifiers::default();
         assert!(
-            min_w <= card_w && min_h <= card_h,
-            "the platform's fixed floor ({min_w}x{min_h}) must not hold the card ({card_w}x{card_h}) open"
+            !shortcut_takes_key(true, &plain, false),
+            "Space, m and p in the sound-path field are typing, not shortcuts"
+        );
+        assert!(
+            shortcut_takes_key(false, &plain, false),
+            "a plain key outside a field is the window's"
+        );
+        // the help chord stays global where the family expects it
+        let control = gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(shortcut_takes_key(true, &control, true));
+        assert!(
+            !shortcut_takes_key(true, &plain, true),
+            "a bare `?` is a character of a path, so it types"
+        );
+        // a modified key is never a plain shortcut, in or out of a field
+        assert!(!shortcut_takes_key(false, &control, false));
+    }
+
+    #[test]
+    fn a_fresh_window_title_names_no_paused_session() {
+        assert_eq!(
+            activity_word(false, false, Phase::Work, 1500),
+            None,
+            "a window that has only shown the launch default has no session to claim"
+        );
+        assert_eq!(
+            activity_word(true, true, Phase::Work, 1500).as_deref(),
+            Some("Work 25:00")
+        );
+        assert_eq!(
+            activity_word(false, true, Phase::Work, 1499).as_deref(),
+            Some("Paused 24:59"),
+            "a session the user actually stopped keeps the paused form"
         );
     }
 }

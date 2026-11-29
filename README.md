@@ -70,7 +70,8 @@ warp-pomodoro [--start] [--version|-V]
 Unknown arguments are ignored, so a stale desktop shortcut never blocks the
 window. `WARP_POMODORO_MODE=full` or `=mini` overrides the saved window mode
 for one launch. A second launch forwards `focus` to the running window and
-exits.
+exits; one that cannot reach the window (a launch whose door failed to bind)
+exits with a sentence rather than opening a second timer over the same files.
 
 ## Where it keeps its files
 
@@ -80,6 +81,7 @@ exits.
 | `~/.warp/pomodoro/history.json` | the completed sessions |
 | `~/.warp/pomodoro/state.json` | the live snapshot, written on every edge |
 | `~/.warp/pomodoro/ipc.port`, `ipc.token` | the door endpoint |
+| `~/.warp/pomodoro/instance.lock` | the one-window lock, held while the app runs |
 | `~/.warp/logs/` | the suite's shared rolling logs |
 
 `state.json` is written on every **edge** — start, pause, reset, skip, a phase
