@@ -174,7 +174,9 @@ impl MainWindow {
                 this.settings_changed(cx);
             }),
         ));
-        if self.topmost_taken == Some(false) {
+        // the same platform answer the card's pin reads: the hint appears
+        // exactly when the pin is wanted and the compositor refused it
+        if settings.always_on_top && self.topmost_taken == Some(false) {
             rows.push(sound_note(
                 "This compositor does not support always-on-top; the setting is saved.".to_string(),
                 false,

@@ -224,9 +224,15 @@ pub struct MainWindow {
     window_title: String,
     /// When the last phase end started its ring bloom.
     bloom: Option<Instant>,
+    /// The window's route to the compositor: every float/pin/resize intent is
+    /// posted here, and the tick reads its answer. On Hyprland the work runs
+    /// on a worker thread, so a mode switch never spawns `hyprctl` in a frame.
+    shell: crate::topmost::Shell,
     /// Whether the platform accepted the always-on-top intent; `None` until
     /// the first application, `Some(false)` when the compositor has no such
-    /// control (the Settings page shows the hint then).
+    /// control (the Settings page shows the hint then, and the card's pin
+    /// reads as not honoured). It is the platform's answer — the one source
+    /// both surfaces read — never the stored setting.
     pub(crate) topmost_taken: Option<bool>,
     /// The startup intent still has to be applied once the window is mapped
     /// (the compositor may not list it yet at construction).
@@ -326,6 +332,7 @@ impl MainWindow {
             card_press: None,
             window_title: String::new(),
             bloom: None,
+            shell: crate::topmost::Shell::start(),
             topmost_taken: None,
             pending_topmost: mode == WindowMode::Mini,
             floating: None,
@@ -485,14 +492,14 @@ impl MainWindow {
         // the full window again. The resize runs in both directions: the float
         // only decides who re-tiles, and a compositor without its own IPC would
         // otherwise keep the card's box around the dashboard.
-        self.apply_topmost(window);
-        // the tick re-reads the floating state, so nothing to invalidate here
+        //
+        // The intent carries the float, the pin and the box in one request, so
+        // the compositor needs a single `clients` read for the whole switch —
+        // and on Linux that read runs on the worker, never in this frame.
         let (width, height) = self.mode_size(mode);
+        self.apply_topmost(window, Some((width, height)));
+        // the tick re-reads the floating state, so nothing to invalidate here
         window.resize(gpui::size(px(width), px(height)));
-        // Wayland treats the client's size request as a hint; where the
-        // compositor has its own IPC (Hyprland), the box is asked for directly
-        // so the window and the card cannot disagree
-        crate::topmost::resize(window, width, height);
         cx.notify();
     }
 
@@ -510,30 +517,39 @@ impl MainWindow {
     pub(crate) fn toggle_topmost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.always_on_top = !self.settings.always_on_top;
         self.settings.save();
-        self.apply_topmost(window);
+        self.apply_topmost(window, None);
         cx.notify();
     }
 
     /// The Settings switch wrote the setting; hand the intent to the platform
-    /// and repaint the page's hint. Only the card has an intent: in the full
-    /// window the layout owns the size and the stacking, so a toggle there
-    /// just waits for the next collapse.
+    /// and repaint the page's hint. Only the card asks for the pin itself — in
+    /// the full window the layout owns the size and the stacking — but the
+    /// switch still has to reach the platform, because Windows has to drop a
+    /// topmost flag the card had set, and only the platform's answer may end
+    /// up under the switch.
     pub(crate) fn reapply_topmost(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.mode == WindowMode::Mini {
-            self.apply_topmost(window);
-        } else {
-            self.topmost_taken = Some(true);
-        }
+        // Even in the full window the switch has to be answered: `topmost_taken`
+        // is the platform's word, and the Settings hint under the switch must
+        // not turn on the pin the full window never asked for.
+        self.apply_topmost(window, None);
         cx.notify();
     }
 
     /// Hands the intent to the platform; the card floats in mini mode on
     /// Linux whether or not the pin is on.
-    fn apply_topmost(&mut self, window: &Window) {
-        let mini = self.mode == WindowMode::Mini;
-        let pin = mini && self.settings.always_on_top;
-        let taken = crate::topmost::apply(window, mini, pin);
-        self.topmost_taken = Some(!pin || taken);
+    ///
+    /// The answer is not this call's return value: on Linux the work is
+    /// queued, and the tick copies the compositor's verdict into
+    /// `topmost_taken` when it arrives.
+    fn apply_topmost(&mut self, window: &Window, resize: Option<(f32, f32)>) {
+        self.shell.apply(
+            window,
+            crate::topmost::Intent {
+                mini: self.mode == WindowMode::Mini,
+                on_top: self.settings.always_on_top,
+                resize,
+            },
+        );
     }
 
     /// The saved size for a mode, or its design size when the session has
@@ -706,15 +722,25 @@ impl MainWindow {
         }
         if self.pending_topmost && window.is_visible() {
             self.pending_topmost = false;
-            self.apply_topmost(window);
-
             // a saved mini opens the card, and the compositor's first frame
             // may have given it the tiled or default size: claim the box
-            if self.mode == WindowMode::Mini {
-                let (width, height) = self.mode_size(self.mode);
+            let resize = (self.mode == WindowMode::Mini).then(|| self.mode_size(self.mode));
+            self.apply_topmost(window, resize);
+            if let Some((width, height)) = resize {
                 window.resize(gpui::size(px(width), px(height)));
-                crate::topmost::resize(window, width, height);
             }
+        }
+
+        // the compositor's verdict on the pin feeds both surfaces that show
+        // it: the Settings hint and the card's pin. A change repaints; the
+        // worker answers once per intent, so this is not a per-frame read.
+        let honoured = self.shell.answer().honoured;
+        if let Some(honoured) = honoured
+            && self.topmost_taken != Some(honoured)
+        {
+            self.topmost_taken = Some(honoured);
+            cx.notify();
+            window.refresh();
         }
 
         let shown_moved = self.shown_state() != shown;
@@ -1276,7 +1302,7 @@ impl Render for MainWindow {
             .flex()
             .flex_col()
             .min_h_0()
-            .bg(theme::background())
+            .bg(theme::surface())
             .track_focus(&page_focus)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 this.handle_key(event, window, cx);

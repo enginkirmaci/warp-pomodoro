@@ -22,13 +22,9 @@ pub const TITLEBAR_H: f32 = warpui_kit_core::shell::TITLE_BAR_HEIGHT;
 /// display step an app owns, and it rides the scale factor like every shell
 /// metric so a text-size change still moves it.
 pub const TIMER_DISPLAY: f32 = 64.;
-/// The countdown's line height.
-pub const TIMER_DISPLAY_LINE: f32 = 74.;
 /// A cycle dot's diameter and the gap between dots.
 pub const CYCLE_DOT: f32 = 9.;
 pub const CYCLE_DOT_GAP: f32 = 7.;
-/// The widest the timer page's centred column goes.
-pub const TIMER_CONTENT_MAX_W: f32 = 320.;
 /// The countdown ring around the clock, and the arc's thickness.
 pub const RING_SIZE: f32 = 300.;
 pub const RING_THICKNESS: f32 = 10.;
@@ -108,13 +104,8 @@ pub use warpui_kit_core::palette::{
     panel, popup, raised, surface, text, text_dim, text_muted, well, window_chrome,
 };
 
-// the app's own spellings, one-liners over the readers above
-pub fn background() -> gpui::Rgba {
-    surface()
-}
-pub fn overlay() -> gpui::Rgba {
-    popup()
-}
-pub fn text_faint() -> gpui::Rgba {
-    text_muted()
-}
+// The page background is the kit's `surface()` directly; the app used to keep
+// a `background()`/`overlay()`/`text_faint()` alias layer here, but the last
+// two shadowed nothing and `text_faint` shadowed the kit's own, fainter reader
+// with `text_muted()` — the misleading one. Call the kit because that is the
+// name that means what it says.

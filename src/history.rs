@@ -73,14 +73,38 @@ pub struct History {
 }
 
 impl History {
-    /// Reads the log. A missing file is empty history; an unreadable or
-    /// corrupt file is logged and treated as empty (the timer keeps working —
-    /// only the counts lose their past).
+    /// Reads the log. A missing file is empty history; a pre-versioning file
+    /// is imported once and rewritten with the version (exactly as the
+    /// settings importer does — the first `save` after an import would
+    /// otherwise drop every session the old file holds); a file this build
+    /// cannot read (a newer schema, corrupt JSON) is logged and treated as
+    /// empty, so the timer keeps working and only the counts lose their past.
     pub fn load() -> Self {
-        let store = Store::<History>::new(AppPaths::history_file());
-        match store.load_or_default() {
+        Self::load_from(AppPaths::history_file())
+    }
+
+    /// The importer's seam and `load`'s body: the same document at `path`.
+    fn load_from(path: std::path::PathBuf) -> Self {
+        let store = Store::<History>::new(path.clone());
+        match store.load() {
             Ok(mut history) => {
                 history.trim();
+                history
+            }
+            Err(err) if err.needs_import() => {
+                // the pre-versioning shape is the same `sessions` object
+                // without the version key, and `#[serde(default)]` reads it
+                // as-is; a file the type cannot read at all imports as empty,
+                // which is what the settings importer does too
+                let imported = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<History>(&text).ok())
+                    .unwrap_or_default();
+                let mut history = imported;
+                history.trim();
+                if let Err(err) = store.save(&history) {
+                    tracing::warn!("could not write the imported history: {err}");
+                }
                 history
             }
             Err(err) => {
@@ -191,6 +215,72 @@ mod tests {
             MAX_WORK_SESSIONS * 2,
             "breaks inside the window stay"
         );
+    }
+
+    fn temp_file(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "warp-pomodoro-history-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("history.json")
+    }
+
+    #[test]
+    fn a_pre_versioning_file_is_imported_once_and_rewritten_with_the_version() {
+        let path = temp_file("import");
+        // the old shape: the sessions array without a schema_version
+        let old = serde_json::json!({
+            "sessions": [
+                {"kind": "work", "started_at": "2026-11-15T09:00:00+03:00",
+                 "ended_at": "2026-11-15T09:25:00+03:00", "seconds": 1500}
+            ]
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+
+        let history = History::load_from(path.clone());
+        assert_eq!(history.sessions.len(), 1, "the old sessions are imported");
+        assert_eq!(history.sessions[0].kind, Phase::Work);
+
+        // the import rewrote the document with the version this build writes
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["schema_version"], 1);
+        assert_eq!(saved["sessions"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_cap_is_enforced_on_load_as_well_as_on_record() {
+        let path = temp_file("cap-load");
+        let mut history = History::default();
+        for index in 0..(MAX_WORK_SESSIONS + 10) {
+            history.sessions.push(session(
+                Phase::Work,
+                &format!("2026-{:02}-{:02}", index % 12 + 1, index % 28 + 1),
+                "09:00",
+            ));
+        }
+        let store = Store::<History>::new(path.clone());
+        store.save(&history).unwrap();
+
+        let loaded = History::load_from(path.clone());
+        let work = loaded
+            .sessions
+            .iter()
+            .filter(|session| session.kind == Phase::Work)
+            .count();
+        assert_eq!(
+            work, MAX_WORK_SESSIONS,
+            "an over-long file is capped when it is read, not only when a session is recorded"
+        );
+        assert_eq!(
+            loaded.sessions.first(),
+            history.sessions.get(10),
+            "the ten oldest sessions are the ones dropped"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

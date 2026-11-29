@@ -41,7 +41,7 @@ impl MainWindow {
         let ring = self.ring_state(Instant::now());
         let ink = gpui::Hsla::from(theme::accent());
         let track = gpui::Hsla::from(theme::raised());
-        let pinned = self.settings.always_on_top;
+        let (pinned, refused) = pin_state(self.settings.always_on_top, self.topmost_taken);
 
         let phase_line = SharedString::from(format!("{} · {}/{}", phase.label(), completed, every));
         let next_minutes = self.timer.length_of(next) / 60;
@@ -160,12 +160,14 @@ impl MainWindow {
                         },
                         if running { "Pause" } else { "Start" },
                         false,
+                        false,
                         cx.listener(|this, _, _, cx| this.toggle_timer(cx)),
                     ))
                     .child(self.mini_button(
                         "mini-expand",
                         "icons/icon-expand.svg",
                         "Full screen",
+                        false,
                         false,
                         cx.listener(|this, _, window, cx| {
                             this.set_mode(WindowMode::Full, window, cx)
@@ -174,18 +176,23 @@ impl MainWindow {
                     .child(self.mini_button(
                         "mini-pin",
                         "icons/icon-pin.svg",
-                        if pinned {
+                        if refused {
+                            "Always on top is not supported by this compositor; \
+                             the setting is saved"
+                        } else if pinned {
                             "Always on top on"
                         } else {
                             "Always on top off"
                         },
                         pinned,
+                        refused,
                         cx.listener(|this, _, window, cx| this.toggle_topmost(window, cx)),
                     ))
                     .child(self.mini_button(
                         "mini-close",
                         "icons/icon-window-close.svg",
                         "Close",
+                        false,
                         false,
                         cx.listener(|this, _, window, _| {
                             this.flush_exit();
@@ -197,16 +204,19 @@ impl MainWindow {
     }
 
     /// One mini control: a small square icon button that stops its own press
-    /// from dragging the card. `active` fills it for the pin's on state.
+    /// from dragging the card. `active` fills it for the pin's on state;
+    /// `refused` is the compositor's word that the fill is not available, and
+    /// the icon dims to the muted ink instead of the accent.
     fn mini_button(
         &self,
         id: &'static str,
         icon_path: &'static str,
         tooltip: &'static str,
         active: bool,
+        refused: bool,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> gpui::AnyElement {
-        let color = if active {
+        let color = if active && !refused {
             theme::accent_ink()
         } else {
             theme::text_muted()
@@ -223,9 +233,9 @@ impl MainWindow {
             .items_center()
             .justify_center()
             .rounded(px(6.))
-            .when(active, |button| button.bg(theme::accent_soft()))
+            .when(active && !refused, |button| button.bg(theme::accent_soft()))
             .hover(|button| {
-                if active {
+                if active && !refused {
                     button.bg(theme::accent_soft())
                 } else {
                     button.bg(theme::raised())
@@ -238,5 +248,52 @@ impl MainWindow {
             })
             .child(icon(icon_path, px(theme::icon_small()), color))
             .into_any_element()
+    }
+}
+
+/// The card's pin, from the one platform answer both surfaces read: `pinned`
+/// fills the control, `refused` says the pin was wanted and the compositor
+/// said no, so the control reads as not honoured instead of lit.
+///
+/// Until the first answer arrives (`None`) the stored setting is what the card
+/// shows, so a fresh window does not flash "unsupported" before the
+/// compositor has spoken; `Some(false)` while the setting is off is a refusal
+/// of an intent nobody has, and neither state lights anything.
+pub(crate) fn pin_state(setting: bool, answer: Option<bool>) -> (bool, bool) {
+    let refused = setting && answer == Some(false);
+    (setting && !refused, refused)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pin_state;
+
+    #[test]
+    fn the_pin_follows_the_platform_not_the_setting() {
+        assert_eq!(
+            pin_state(true, Some(true)),
+            (true, false),
+            "the compositor took the pin, so the control is lit"
+        );
+        assert_eq!(
+            pin_state(true, Some(false)),
+            (false, true),
+            "the pin was wanted and refused: it reads as not honoured"
+        );
+        assert_eq!(
+            pin_state(true, None),
+            (true, false),
+            "before the first answer the stored intent is what the card shows"
+        );
+        assert_eq!(
+            pin_state(false, Some(true)),
+            (false, false),
+            "a pin the user turned off is off, whatever the compositor once took"
+        );
+        assert_eq!(
+            pin_state(false, Some(false)),
+            (false, false),
+            "a refusal of an intent nobody has is not a hint"
+        );
     }
 }

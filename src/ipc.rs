@@ -109,15 +109,13 @@ impl Door {
         let token = door::random_token();
         std::fs::create_dir_all(&dir)?;
         // token first: a reader that sees a port is entitled to its token. Both
-        // files are created 0o600 — restricting after a default-mode write
-        // leaves a window where the token is world-readable (`restrict_perms`
-        // stays as belt-and-braces).
+        // files are written 0o600 on the temp file and renamed into place, so
+        // a concurrent poll reads the old endpoint or the whole new one, never
+        // a truncated number.
         let token_path = door::token_file_in(&dir);
-        door::write_private(&token_path, &token)?;
-        door::restrict_perms(&token_path);
+        publish_endpoint(&token_path, &token)?;
         let port_path = door::port_file_in(&dir);
-        door::write_private(&port_path, &format!("{port}\n"))?;
-        door::restrict_perms(&port_path);
+        publish_endpoint(&port_path, &format!("{port}\n"))?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let accept = std::thread::Builder::new()
@@ -164,6 +162,52 @@ impl Drop for Door {
         }
         unpublish(self);
     }
+}
+
+/// Publishes one endpoint file atomically: the 1 Hz `status` poll reads these
+/// files while they are being replaced, and a truncate-then-write let it read
+/// `"12"` from `"12345"` — a valid but wrong port. Temp + rename in the same
+/// directory gives the reader either the old file or the whole new one.
+///
+/// The mode stays 0600 on the temp file, so neither the token nor the port
+/// file is ever world-readable, not even between the write and a chmod.
+fn publish_endpoint(path: &Path, value: &str) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "endpoint".into());
+    let tmp = dir.join(format!("{file_name}.{}.tmp", unique_suffix()));
+    door::write_private(&tmp, value)?;
+    door::restrict_perms(&tmp);
+    if std::fs::rename(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    // Windows refuses to rename over an existing file a reader holds open;
+    // the old endpoint is worth less than the new one, so drop and retry once
+    // (the same fallback the kit's `write_atomically` takes)
+    if std::fs::remove_file(path).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(std::io::Error::other(format!(
+        "could not publish {}",
+        path.display()
+    )))
+}
+
+/// A suffix unique within the process: the door is one per process in the app,
+/// but a probe binary runs several doors at once, and a shared temp name would
+/// let two of them rename each other's bytes into place.
+fn unique_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos:x}-{serial}", std::process::id())
 }
 
 /// The published endpoint, or None until this (or a newer) instance binds.
