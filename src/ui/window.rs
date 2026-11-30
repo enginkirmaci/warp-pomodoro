@@ -1043,8 +1043,11 @@ impl MainWindow {
                     // the family link moved to the brand side, where the other
                     // four apps keep their siblings: it is not a window action,
                     // and inside the cluster it was the one thing making
-                    // Pomodoro's caption strip differ from the family's
-                    .child(shell::bar_separator())
+                    // Pomodoro's caption strip differ from the family's.
+                    //
+                    // No rule opens this group: its left is the flexible
+                    // spacer (or the activity chip), not an icon, and a rule
+                    // with nothing on its left is one the bar does not need.
                     .child(shell::window_button(
                         "pomodoro-collapse",
                         "Mini screen",
