@@ -63,6 +63,17 @@ fn the_mini_card_collapses_expands_and_remembers_the_mode(cx: &mut TestAppContex
     assert!(cx.debug_bounds("pomodoro-rail").is_some());
     assert!(cx.debug_bounds("timer-ring").is_some());
     assert!(cx.debug_bounds("mini-card").is_none());
+    // the dashboard does carry the family bar's brand column and its family
+    // link — the pairing with the absence assertions below is what makes those
+    // mean "the exemption held" rather than "the selector was renamed"
+    assert!(
+        cx.debug_bounds("pomodoro-titlebar-left").is_some(),
+        "the dashboard draws the family title bar"
+    );
+    assert!(
+        cx.debug_bounds("pomodoro-launch-station").is_some(),
+        "the dashboard carries its sibling launch link"
+    );
 
     // the titlebar's collapse button turns the window into the mini card
     click(cx, "pomodoro-collapse");
@@ -72,6 +83,19 @@ fn the_mini_card_collapses_expands_and_remembers_the_mode(cx: &mut TestAppContex
     for control in ["mini-toggle", "mini-expand", "mini-pin", "mini-close"] {
         assert!(cx.debug_bounds(control).is_some(), "{control} renders");
     }
+    // The mini card is exempt from the family title bar: it never reaches
+    // `render_titlebar`, so the dashboard's brand column and its family link
+    // are absent while the card is up. Asserted here because that exemption is
+    // structural — a future refactor that routes both modes through one bar
+    // would silently eat the card's surface with a 46px strip.
+    assert!(
+        cx.debug_bounds("pomodoro-titlebar-left").is_none(),
+        "the mini card draws no family title bar"
+    );
+    assert!(
+        cx.debug_bounds("pomodoro-launch-station").is_none(),
+        "the mini card carries no sibling launch link"
+    );
     // a plain click on the card's face is neither a drag nor the expand: the
     // card arms the move on a press and starts it only once the pointer
     // travels, so a click stays a click

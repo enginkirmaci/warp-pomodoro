@@ -927,7 +927,6 @@ impl MainWindow {
         // is always floating, so it never shows one.
         let zoom_available = shell::zoom_control_in_render(window, &mut self.zoom_retry);
         shell::title_bar()
-            .px(px(14.))
             // the whole bar drags; the window buttons occlude it from the
             // Windows hit test and stop the press so they stay clickable
             .window_control_area(WindowControlArea::Drag)
@@ -962,28 +961,35 @@ impl MainWindow {
             // the left column: the app's mark and name, then the family's
             // links. One flexible column, balanced by the spacer before the
             // window controls, so the bar reads centred at any width.
+            //
+            // The mini card never reaches this function: `render` sends it to
+            // `mini::render_mini`, which draws its own compact bar. That is why
+            // the mini card is exempt from the family shape by construction
+            // rather than by a flag here.
             .child(
-                div()
+                shell::title_bar_left()
                     .debug_selector(|| "pomodoro-titlebar-left".into())
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(about::brand_tile(
-                        about::AppId::Pomodoro,
-                        28.,
-                        theme::icon_small(),
-                    ))
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(theme::font_brand()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
-                            .whitespace_nowrap()
-                            .child("Warp Pomodoro"),
-                    ),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(about::glyph(
+                                about::AppId::Pomodoro,
+                                px(theme::icon_large()),
+                                theme::accent_ink(),
+                            ))
+                            .child(shell::wordmark(about::AppId::Pomodoro)),
+                    )
+                    .child(shell::bar_separator())
+                    // the family link sits with the brand in suite order, not
+                    // inside the window cluster: it is not a window action
+                    .child(shell::app_links().child(shell::app_link(
+                        "pomodoro-launch-station",
+                        about::AppId::Station,
+                        "Open Warp Station",
+                    ))),
             )
             .child(div().flex_1())
             .child(
@@ -1034,15 +1040,11 @@ impl MainWindow {
                             )
                         },
                     )
-                    // the family link lives with the window controls, so the
-                    // brand cluster carries only this app's own mark
-                    .child(shell::window_button(
-                        "pomodoro-launch-station",
-                        "Open Warp Station",
-                        SHOW_TOOLTIPS,
-                        about::mark(about::AppId::Station, 16.).into_any_element(),
-                        |_, _, _| launch_sibling("warp-station"),
-                    ))
+                    // the family link moved to the brand side, where the other
+                    // four apps keep their siblings: it is not a window action,
+                    // and inside the cluster it was the one thing making
+                    // Pomodoro's caption strip differ from the family's
+                    .child(shell::bar_separator())
                     .child(shell::window_button(
                         "pomodoro-collapse",
                         "Mini screen",
@@ -1057,50 +1059,57 @@ impl MainWindow {
                             this.set_mode(WindowMode::Mini, window, cx)
                         }),
                     ))
-                    .child(shell::window_button(
-                        "pomodoro-minimize",
-                        "Minimize",
-                        SHOW_TOOLTIPS,
-                        icon(
-                            "icons/icon-window-minimize.svg",
-                            px(theme::icon_medium()),
-                            theme::text_muted(),
-                        )
-                        .into_any_element(),
-                        |_, window, _| window.minimize_window(),
-                    ))
-                    .when(zoom_available, |bar| {
-                        bar.child(shell::window_button(
-                            "pomodoro-zoom",
-                            shell::zoom_label(maximized),
-                            SHOW_TOOLTIPS,
-                            shell::zoom_glyph(maximized, theme::text_muted()),
-                            cx.listener(|_, _, window, cx| {
-                                window.zoom_window();
-                                // the compositor toggles asynchronously —
-                                // nudge a re-render so the maximize/restore
-                                // glyph keeps up
-                                cx.notify();
-                            }),
-                        ))
-                    })
-                    .child(shell::window_close_button(
-                        "pomodoro-close",
-                        SHOW_TOOLTIPS,
-                        icon(
-                            "icons/icon-window-close.svg",
-                            px(theme::icon_medium()),
-                            theme::text_muted(),
-                        )
-                        .into_any_element(),
-                        cx.listener(|this, _, window, cx| {
-                            // closing is a save point: the paused snapshot and
-                            // the endpoint cleanup land before the window goes
-                            this.flush_exit();
-                            let _ = cx;
-                            window.remove_window();
-                        }),
-                    )),
+                    .child(shell::bar_separator())
+                    .child(
+                        shell::window_cluster()
+                            .when(shell::minimize_control_visible(), |row| {
+                                row.child(shell::window_button(
+                                    "pomodoro-minimize",
+                                    "Minimize",
+                                    SHOW_TOOLTIPS,
+                                    icon(
+                                        "icons/icon-window-minimize.svg",
+                                        px(theme::icon_medium()),
+                                        theme::text_muted(),
+                                    )
+                                    .into_any_element(),
+                                    |_, window, _| window.minimize_window(),
+                                ))
+                            })
+                            .when(zoom_available, |row| {
+                                row.child(shell::window_button(
+                                    "pomodoro-zoom",
+                                    shell::zoom_label(maximized),
+                                    SHOW_TOOLTIPS,
+                                    shell::zoom_glyph(maximized, theme::text_muted()),
+                                    cx.listener(|_, _, window, cx| {
+                                        window.zoom_window();
+                                        // the compositor toggles asynchronously —
+                                        // nudge a re-render so the maximize/restore
+                                        // glyph keeps up
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .child(shell::window_close_button(
+                                "pomodoro-close",
+                                SHOW_TOOLTIPS,
+                                icon(
+                                    "icons/icon-window-close.svg",
+                                    px(theme::icon_medium()),
+                                    theme::text_muted(),
+                                )
+                                .into_any_element(),
+                                cx.listener(|this, _, window, cx| {
+                                    // closing is a save point: the paused snapshot
+                                    // and the endpoint cleanup land before the
+                                    // window goes
+                                    this.flush_exit();
+                                    let _ = cx;
+                                    window.remove_window();
+                                }),
+                            )),
+                    ),
             )
             .into_any_element()
     }
