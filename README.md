@@ -7,22 +7,8 @@ rail.
 Part of the [warp suite](https://github.com/enginkirmaci/warp-suite). Rust and
 GPUI.
 
-## Install
-
-The normal way is the suite bundle, which installs every warp app at once:
-
-- **Linux** — download `warp-suite-<version>-linux.tar.gz` from the
-  [suite release](https://github.com/enginkirmaci/warp-suite/releases), extract
-  it, and run `./install.sh`. Binaries go to `~/.local/bin`, desktop entries
-  and icons to `~/.local/share`; everything is per-user, no root needed.
-- **Windows** — download `warp-suite-<version>-windows-x64.zip`, extract it,
-  and run `install.cmd`. It installs under
-  `%LOCALAPPDATA%\Programs\warp-suite` with a Start Menu folder. The same ZIP
-  is portable: run the executables under `apps\` without installing.
-
-warp-pomodoro also ships on its own: the Linux tarball and the Windows portable
-zip and installer are on
-[this repository's releases](https://github.com/enginkirmaci/warp-pomodoro/releases).
+The install bundle, the per-app release assets and the app table are in
+[warp-suite's README](https://github.com/enginkirmaci/warp-suite#the-suite).
 
 ## Run
 
@@ -88,27 +74,6 @@ exits with a sentence rather than opening a second timer over the same files.
 end, a settings change — so a running session costs zero writes between them.
 `updated_at` is when the state last moved, not a heartbeat; the live countdown
 is what the door answers.
-
-## Siblings
-
-| App | What it adds |
-| --- | --- |
-| [warp-station](https://github.com/enginkirmaci/warp-station) | the workbench whose rail page shows this timer live |
-| [warp-agent](https://github.com/enginkirmaci/warp-agent) | the chat client |
-| [warp-notes](https://github.com/enginkirmaci/warp-notes) | per-repo markdown notes |
-| [warp-flow](https://github.com/enginkirmaci/warp-flow) | the workflow engine |
-| [warp-snapit](https://github.com/enginkirmaci/warp-snapit) | the Windows zone snapper |
-
-## Build and package
-
-```sh
-cargo build --release
-```
-
-The `release` workflow packages this repository alone: on Linux it stages the
-binary, the desktop entry and the hicolor icons into a tarball; on Windows it
-writes the portable zip and the Inno Setup installer. The assets stay here
-under `packaging/`.
 
 ## License
 
