@@ -122,7 +122,7 @@ mod tests {
         timer.start();
         let written = timer.snapshot(&[], Local::now());
         // the tick's next second: the remainder moved, nothing else did
-        timer.advance(1);
+        timer.advance(1, Local::now());
         let ticking = timer.snapshot(&[], Local::now());
         assert_eq!(ticking.remaining_seconds + 1, written.remaining_seconds);
         assert!(

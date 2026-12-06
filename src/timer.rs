@@ -52,6 +52,13 @@ pub struct Transition {
     pub next: Phase,
     /// The ended phase's full length in seconds (the history entry's `seconds`).
     pub seconds: u32,
+    /// The instant the phase really reached zero. A tick that crossed several
+    /// boundaries hands back one of these per phase, replayed backwards from
+    /// the tick's own `now`: a laptop that slept through a work phase and the
+    /// break after it attributes each one to the moment it actually finished,
+    /// so the rows do not overlap and a phase that ended before midnight is
+    /// dated to the day it ended on.
+    pub ended_at: DateTime<Local>,
 }
 
 /// The state file's and the door's payload, exactly the contract's fields.
@@ -158,12 +165,9 @@ impl Timer {
 
     /// The phase's length at the current settings.
     pub fn length_of(&self, phase: Phase) -> u32 {
-        let minutes = match phase {
-            Phase::Work => self.settings.work_minutes,
-            Phase::ShortBreak => self.settings.short_break_minutes,
-            Phase::LongBreak => self.settings.long_break_minutes,
-        };
-        minutes.clamp(1, 24 * 60) * 60
+        // the clamp lives in the settings, so a phase's length is one answer
+        // wherever it is asked for
+        self.settings.phase_seconds(phase)
     }
 
     pub fn start(&mut self) {
@@ -207,10 +211,17 @@ impl Timer {
         self.running = running;
     }
 
-    /// Runs the countdown forward `seconds`, completing every phase boundary
-    /// it crosses. Returns one transition per completed phase, in order; the
-    /// caller records history and notifies from them.
-    pub fn advance(&mut self, seconds: u64) -> Vec<Transition> {
+    /// Runs the countdown forward `seconds` from `now`, completing every phase
+    /// boundary it crosses. Returns one transition per completed phase, in
+    /// order; the caller records history and notifies from them.
+    ///
+    /// `now` is the instant the countdown has reached — the tick's sample, not
+    /// this call's — and each transition is stamped with the instant its own
+    /// phase ended, recovered by walking the boundaries backwards from `now`
+    /// once the forward pass knows them all. The forward pass needs only the
+    /// lengths, so the stamps cost one subtraction per phase and exist even
+    /// though the clock is an argument rather than a reading.
+    pub fn advance(&mut self, seconds: u64, now: DateTime<Local>) -> Vec<Transition> {
         let mut transitions = Vec::new();
         let mut left = seconds;
         while left > 0 && self.running {
@@ -227,7 +238,18 @@ impl Timer {
                 ended,
                 next,
                 seconds: ended_seconds,
+                // stamped below, once the walk back from `now` is known
+                ended_at: now,
             });
+        }
+        // Replay the boundaries backwards: the last phase in the list is the
+        // one that ended at `now`, the one before it ended its own length
+        // earlier, and so on. The first boundary crossed is therefore the
+        // oldest stamp, which is the order the rows land in.
+        let mut end = now;
+        for transition in transitions.iter_mut().rev() {
+            transition.ended_at = end;
+            end -= Duration::seconds(i64::from(transition.seconds));
         }
         transitions
     }
@@ -331,6 +353,12 @@ pub fn work_counts(sessions: &[Session], today: NaiveDate) -> WorkCounts {
 mod tests {
     use super::*;
 
+    /// The tick's sample for the tests that do not care about the stamp: the
+    /// boundaries are all that `advance` reads it for in those.
+    fn now() -> DateTime<Local> {
+        Local::now()
+    }
+
     fn settings(change: impl FnOnce(&mut Settings)) -> Settings {
         let mut settings = Settings::default();
         change(&mut settings);
@@ -342,7 +370,7 @@ mod tests {
     fn finish(timer: &mut Timer) -> Transition {
         timer.start();
         let remaining = u64::from(timer.remaining_seconds());
-        let mut transitions = timer.advance(remaining);
+        let mut transitions = timer.advance(remaining, now());
         assert_eq!(transitions.len(), 1, "one phase boundary per finish");
         transitions.remove(0)
     }
@@ -371,10 +399,10 @@ mod tests {
     fn the_countdown_runs_down_and_a_pause_freezes_it() {
         let mut timer = Timer::new(&Settings::default());
         timer.start();
-        assert!(timer.advance(1).is_empty());
+        assert!(timer.advance(1, now()).is_empty());
         assert_eq!(timer.remaining_seconds(), 1499);
         timer.pause();
-        assert!(timer.advance(10).is_empty());
+        assert!(timer.advance(10, now()).is_empty());
         assert_eq!(timer.remaining_seconds(), 1499);
         timer.start();
         assert_eq!(timer.remaining_seconds(), 1499);
@@ -384,13 +412,16 @@ mod tests {
     fn a_completed_work_session_counts_and_starts_the_short_break() {
         let mut timer = Timer::new(&Settings::default());
         timer.start();
-        let transitions = timer.advance(1500);
+        let start = now();
+        let transitions = timer.advance(1500, start);
         assert_eq!(
             transitions,
             vec![Transition {
                 ended: Phase::Work,
                 next: Phase::ShortBreak,
                 seconds: 1500,
+                // one phase, so the tick's own sample is its end
+                ended_at: start,
             }]
         );
         assert_eq!(timer.phase(), Phase::ShortBreak);
@@ -406,7 +437,7 @@ mod tests {
             settings.auto_start_work = true;
         }));
         timer.start();
-        timer.advance(1500);
+        timer.advance(1500, now());
         assert_eq!(timer.phase(), Phase::ShortBreak);
         assert!(!timer.running());
         // auto_start_work is on: finishing the break starts work by itself
@@ -446,7 +477,7 @@ mod tests {
     fn a_skipped_work_session_records_nothing_and_keeps_running() {
         let mut timer = Timer::new(&Settings::default());
         timer.start();
-        timer.advance(10);
+        timer.advance(10, now());
         timer.skip();
         assert_eq!(timer.phase(), Phase::ShortBreak);
         assert_eq!(timer.completed_in_cycle(), 0);
@@ -477,7 +508,7 @@ mod tests {
     fn a_reset_returns_the_phase_to_full_and_pauses() {
         let mut timer = Timer::new(&Settings::default());
         timer.start();
-        timer.advance(10);
+        timer.advance(10, now());
         timer.reset();
         assert_eq!(timer.remaining_seconds(), 1500);
         assert!(!timer.running());
@@ -487,7 +518,7 @@ mod tests {
     fn a_long_tick_reports_every_phase_it_crossed() {
         let mut timer = Timer::new(&settings(|settings| settings.auto_start_work = true));
         timer.start();
-        let transitions = timer.advance(1800);
+        let transitions = timer.advance(1800, now());
         assert_eq!(transitions.len(), 2);
         assert_eq!(transitions[0].ended, Phase::Work);
         assert_eq!(transitions[0].next, Phase::ShortBreak);
@@ -497,11 +528,75 @@ mod tests {
         assert_eq!(timer.remaining_seconds(), 1500);
     }
 
+    /// A tick that walked two boundaries must stamp them a phase apart, not
+    /// both at the wake-up instant. The work phase is 25 minutes and the break
+    /// after it 5, so the work session ended five minutes before the break did
+    /// — and a window that slept through both used to write the same
+    /// `ended_at` on the two history rows, overlapping `clock_range()` and
+    /// crediting the work session to the wake-up day.
+    #[test]
+    fn a_tick_that_crossed_two_boundaries_stamps_them_a_phase_apart() {
+        let mut timer = Timer::new(&settings(|settings| settings.auto_start_work = true));
+        timer.start();
+        let woke = Local::now();
+        // 1800 s is the whole work phase and the whole short break after it,
+        // plus nothing: both boundaries fall inside this one tick
+        let transitions = timer.advance(1800, woke);
+        assert_eq!(transitions.len(), 2, "the tick crossed two boundaries");
+        assert_eq!(
+            transitions[1].ended_at, woke,
+            "the last phase in the list is the one that ended at the tick's own sample"
+        );
+        assert_eq!(
+            transitions[0].ended_at,
+            woke - Duration::seconds(300),
+            "the work phase ended a whole break before the tick that noticed it"
+        );
+        assert_eq!(
+            transitions[1].ended_at - transitions[0].ended_at,
+            Duration::seconds(300),
+            "the rows are the break's length apart, not the same instant"
+        );
+        assert_ne!(
+            transitions[0].ended_at, transitions[1].ended_at,
+            "two rows at one instant is the overlap this stamps away"
+        );
+    }
+
+    /// The tick's `now` is the sample the countdown reached, so a phase that
+    /// ended before midnight is stamped before midnight even when the tick
+    /// lands after it — the day attribution the counts read.
+    #[test]
+    fn a_phase_that_ended_before_midnight_is_stamped_before_it() {
+        let mut timer = Timer::new(&settings(|settings| settings.auto_start_work = true));
+        timer.start();
+        let midnight = NaiveDate::from_ymd_opt(2026, 11, 15)
+            .and_then(|day| day.and_hms_opt(0, 0, 0))
+            .expect("a legal local midnight")
+            .and_local_timezone(Local)
+            .earliest()
+            .expect("a local offset for that midnight");
+        // a tick just after midnight that walked the work phase and the break
+        // before it: the work session ended five minutes before midnight
+        let transitions = timer.advance(1800, midnight + Duration::seconds(60));
+        assert_eq!(transitions.len(), 2);
+        assert_eq!(
+            transitions[0].ended_at.date_naive(),
+            NaiveDate::from_ymd_opt(2026, 11, 14).unwrap(),
+            "a work session that finished before midnight belongs to the day it ended on"
+        );
+        assert_eq!(
+            transitions[1].ended_at.date_naive(),
+            NaiveDate::from_ymd_opt(2026, 11, 15).unwrap(),
+            "the break that ended after it belongs to the new day"
+        );
+    }
+
     #[test]
     fn changing_the_durations_retunes_a_waiting_phase() {
         let mut timer = Timer::new(&Settings::default());
         timer.start();
-        timer.advance(10);
+        timer.advance(10, now());
         timer.pause();
         timer.apply_settings(&settings(|settings| settings.work_minutes = 30));
         assert_eq!(timer.phase_seconds(), 1800);

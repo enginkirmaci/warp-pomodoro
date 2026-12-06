@@ -208,16 +208,16 @@ impl Settings {
         self.sound_volume = value.min(SOUND_VOLUME_MAX);
     }
 
-    pub fn work_seconds(&self) -> u32 {
-        clamp_minutes(self.work_minutes) * 60
-    }
-
-    pub fn short_break_seconds(&self) -> u32 {
-        clamp_minutes(self.short_break_minutes) * 60
-    }
-
-    pub fn long_break_seconds(&self) -> u32 {
-        clamp_minutes(self.long_break_minutes) * 60
+    /// A phase's length in seconds, clamped. [`crate::timer::Timer`] is the one
+    /// caller: the timer must agree with the settings about what a phase is
+    /// worth even after a hand edit, and one clamp cannot drift from another.
+    pub fn phase_seconds(&self, phase: crate::timer::Phase) -> u32 {
+        let minutes = match phase {
+            crate::timer::Phase::Work => self.work_minutes,
+            crate::timer::Phase::ShortBreak => self.short_break_minutes,
+            crate::timer::Phase::LongBreak => self.long_break_minutes,
+        };
+        clamp_minutes(minutes) * 60
     }
 }
 
@@ -240,7 +240,9 @@ mod tests {
         assert!(!settings.auto_start_work);
         assert!(settings.desktop_notifications);
         assert_eq!(settings.sound_volume, SOUND_VOLUME_DEFAULT);
-        assert_eq!(settings.work_seconds(), 1500);
+        assert_eq!(settings.phase_seconds(crate::timer::Phase::Work), 1500);
+        assert_eq!(settings.phase_seconds(crate::timer::Phase::ShortBreak), 300);
+        assert_eq!(settings.phase_seconds(crate::timer::Phase::LongBreak), 900);
     }
 
     #[test]

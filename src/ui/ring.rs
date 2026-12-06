@@ -109,7 +109,12 @@ fn paint(
 /// One arc segment as a stroked path. The sweep is cut into quarter turns so a
 /// full ring never degenerates into a zero-length arc; the `arc_to` sweep flag
 /// keeps every chunk clockwise from the twelve o'clock start.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one arc segment is its geometry: the centre, the radius, the stroke, \
+              the sweep's two ends and the ink — bundling them would name a struct \
+              for a call the ring makes a handful of times"
+)]
 fn stroke_arc(
     window: &mut Window,
     cx: f32,

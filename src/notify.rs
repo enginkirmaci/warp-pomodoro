@@ -1,16 +1,25 @@
-//! Desktop notifications for a phase end: one entry point, one branch per
-//! platform. Failures are logged by [`phase_ended`], never turned into a panic
-//! — a missing notification daemon must not take a timer down.
+//! Desktop notifications for a phase end: the family's one entry point, with
+//! this app's words.
 //!
-//! - Linux (and the other Unix desktops): spawn `notify-send`, which every
-//!   notification daemon ships (the same command-gated pattern the other apps
-//!   use). A missing binary is a log line.
-//! - Windows: a WinRT toast through `tauri-winrt-notification`, addressed by
-//!   PowerShell's whitelisted AppUserModelID so Action Center accepts it
-//!   without a Start-menu registration.
-//! - macOS: a best-effort stub so shared code never blocks on Apple specifics.
+//! The platform half lives in `warpui_kit_platform::desktop_notify` — the
+//! `notify-send` spawner, the WinRT toast and the missing-daemon handling
+//! existed here as a second copy of it, which is the shape the suite keeps
+//! collapsing. What stays in this app is [`phase_summary`]: the one line a
+//! finished phase says.
+//!
+//! There is no focus gate here, deliberately. A Pomodoro's whole point is that
+//! the phase end reaches a person who is working in another window, and the
+//! app's own `desktop_notifications` switch is the only gate it asks for — so
+//! this module builds the notice directly instead of asking
+//! `desktop_notify::wants_desktop`, whose "only when unfocused" default would
+//! silently drop every notice this timer exists to send.
+
+use warpui_kit_platform::desktop_notify::{self, DesktopNotice, Severity};
 
 use crate::timer::Phase;
+
+/// The app's name on the daemon's history line.
+const APP_NAME: &str = "Warp Pomodoro";
 
 /// The one-line title and body of a phase-end notice.
 pub fn phase_summary(ended: Phase, next: Phase) -> (&'static str, String) {
@@ -29,40 +38,13 @@ pub fn phase_summary(ended: Phase, next: Phase) -> (&'static str, String) {
 /// Relays one phase end to the desktop; the settings gate is the caller's.
 pub fn phase_ended(ended: Phase, next: Phase) {
     let (summary, body) = phase_summary(ended, next);
-    if let Err(err) = publish(summary, &body) {
+    let notice = DesktopNotice {
+        severity: Severity::Info,
+        summary: format!("{APP_NAME}: {summary}"),
+        body,
+    };
+    if let Err(err) = desktop_notify::publish(&notice) {
         tracing::warn!("desktop notification failed: {err}");
-    }
-}
-
-/// Publishes one notice on the calling thread. Failures are returned, never
-/// logged twice or turned into a panic.
-pub fn publish(summary: &str, body: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = (summary, body);
-        Ok(())
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        crate::spawn::detached(
-            std::process::Command::new("notify-send")
-                .arg("--app-name=Warp Pomodoro")
-                .arg(summary)
-                .arg(body),
-        )
-        .map_err(|err| format!("notify-send: {err}"))
-    }
-
-    #[cfg(windows)]
-    {
-        use tauri_winrt_notification::Toast;
-
-        Toast::new(Toast::POWERSHELL_APP_ID)
-            .title(summary)
-            .text1(body)
-            .show()
-            .map_err(|err| format!("toast: {err}"))
     }
 }
 

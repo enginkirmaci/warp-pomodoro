@@ -2,7 +2,6 @@
 //! and the three verbs. One primary (Start/Pause), two secondaries (Reset and
 //! Skip), and a hint naming the phase that comes next.
 
-use chrono::Local;
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, px};
 use warpui_kit_core::controls::{BtnKind, button};
@@ -21,7 +20,9 @@ impl MainWindow {
         let every = self.timer.long_break_every();
         let next = self.timer.next_phase();
         let next_minutes = self.timer.length_of(next) / 60;
-        let counts = self.timer.snapshot(&self.history.sessions, Local::now());
+        // the day's and the week's counts come from the window's edge cache:
+        // `Timer::snapshot` walks the whole history and a render path must not
+        let counts = self.counts;
 
         let primary_label = if running {
             "Pause"
@@ -94,7 +95,7 @@ impl MainWindow {
                 "Timer",
                 format!(
                     "{} completed today · {} in the last 7 days",
-                    counts.today_work, counts.week_work
+                    counts.today, counts.week
                 ),
             ))
             .child(

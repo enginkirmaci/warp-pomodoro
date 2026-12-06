@@ -6,7 +6,9 @@
 //! snapshot and fires the phase-end notifications and chime. The ring asks for
 //! animation frames only while a phase-end bloom plays: the countdown itself
 //! steps once a second with the tick, so a running timer draws a frame a second
-//! instead of one per display refresh.
+//! instead of one per display refresh — and the titlebar's chip is words alone,
+//! because [`motion::spinner`] has no frame cap in this kit rev and a turning
+//! glyph would put the window back on the display's beat.
 
 use chrono::Local;
 use gpui::prelude::*;
@@ -27,7 +29,7 @@ use crate::ipc::{self, CommandKind, DoorCommand};
 use crate::settings::{SOUND_VOLUME_MAX, Settings, WindowBox, WindowMode};
 use crate::state::{self, Writer};
 use crate::theme;
-use crate::timer::{Phase, Timer, Transition};
+use crate::timer::{Phase, Timer, Transition, WorkCounts};
 use crate::ui::ring::RingState;
 use crate::ui::{icon, tooltip_text};
 
@@ -66,12 +68,10 @@ struct TickClock {
 }
 
 impl TickClock {
-    fn new() -> Self {
-        Self::at(Instant::now(), SystemTime::now())
-    }
-
-    /// The same clock with both readings given: the unit tests set the pair a
-    /// suspend would produce instead of waiting out the sleep.
+    /// The clock with both readings given. The window seeds it from the
+    /// executor's monotonic reading and the wall clock; the unit tests and the
+    /// probes set the pair a suspend — or a whole phase — would produce
+    /// instead of waiting it out.
     fn at(monotonic: Instant, wall: SystemTime) -> Self {
         Self { monotonic, wall }
     }
@@ -203,6 +203,10 @@ pub struct MainWindow {
     /// Held beside the door so a poll costs the UI nothing: see
     /// [`ipc::StatusSnapshot`].
     status: ipc::StatusSnapshot,
+    /// Today's and the week's completed focus sessions, recounted on the
+    /// timer's edges rather than in a render path: [`Timer::snapshot`] walks
+    /// the whole history, and the Timer page used to run it on every frame.
+    pub(crate) counts: WorkCounts,
     commands: Receiver<DoorCommand>,
     page_focus: FocusHandle,
     /// The tick's clock: whole seconds are handed to the timer so a busy window
@@ -237,10 +241,6 @@ pub struct MainWindow {
     /// The startup intent still has to be applied once the window is mapped
     /// (the compositor may not list it yet at construction).
     pending_topmost: bool,
-    /// Whether the compositor says this window floats, or `None` where it has
-    /// not said (a surface is listed a beat after the frame that draws it).
-    /// Read on the tick, never in a render path: the probe spawns `hyprctl`.
-    floating: Option<bool>,
     /// A retry frame was asked for while the compositor had not listed this
     /// window yet.
     zoom_retry: bool,
@@ -291,6 +291,7 @@ impl MainWindow {
             }
         };
         let snapshot = timer.snapshot(&history.sessions, Local::now());
+        let counts = crate::timer::work_counts(&history.sessions, Local::now().date_naive());
         // the launch state is an edge too: the door must be able to answer a
         // poll from the first frame, before the tick has run once. Station's
         // page is the client, and it opens by asking.
@@ -323,9 +324,14 @@ impl MainWindow {
             writer: Writer::new(),
             door,
             status,
+            counts,
             commands,
             page_focus: cx.focus_handle(),
-            clock: TickClock::new(),
+            // the executor's clock, not `Instant::now()`: it is the same
+            // monotonic reading the tick is scheduled on (the platform clock
+            // delegates to the dispatcher), and a probe can move it forward
+            // instead of waiting out a phase
+            clock: TickClock::at(cx.background_executor().now(), SystemTime::now()),
             fractional: Duration::ZERO,
             quitting: false,
             titlebar_should_move: false,
@@ -335,7 +341,6 @@ impl MainWindow {
             shell: crate::topmost::Shell::start(),
             topmost_taken: None,
             pending_topmost: mode == WindowMode::Mini,
-            floating: None,
             zoom_retry: false,
             has_run: launch.start,
         };
@@ -436,7 +441,18 @@ impl MainWindow {
         self.has_run |= self.timer.running();
         let snapshot = self.timer.snapshot(&self.history.sessions, Local::now());
         self.writer.write_now(&snapshot);
+        // a click is an edge as much as a door verb is: the poll must see it
+        // at once, or Warp Station reads the launch state while the window
+        // shows a running timer
+        self.publish_status(&snapshot);
+        self.recount();
         cx.notify();
+    }
+
+    /// Recounts today's and the week's completed focus sessions from the
+    /// history, which only an edge moves. The Timer page renders the answer.
+    fn recount(&mut self) {
+        self.counts = crate::timer::work_counts(&self.history.sessions, Local::now().date_naive());
     }
 
     pub(crate) fn toggle_timer(&mut self, cx: &mut Context<Self>) {
@@ -650,7 +666,10 @@ impl MainWindow {
         if self.quitting {
             return;
         }
-        let now = Instant::now();
+        // the executor's clock is the monotonic reading this tick is scheduled
+        // on, so the countdown's own arithmetic and the timer that wakes it can
+        // never disagree (and a probe moves it forward for free)
+        let now = cx.background_executor().now();
         // the reconciled reading: a suspend that ended a phase while the
         // laptop slept shows up here as several seconds at once
         let elapsed = self.clock.elapsed(now, SystemTime::now());
@@ -683,7 +702,11 @@ impl MainWindow {
             let whole = self.fractional.as_secs();
             if whole > 0 {
                 self.fractional -= Duration::from_secs(whole);
-                let transitions = self.timer.advance(whole);
+                // the tick's own sample is what the countdown reached: the
+                // timer replays each crossed boundary back from it, so a
+                // suspend that outlived two phases stamps each row at the
+                // instant its own phase ended
+                let transitions = self.timer.advance(whole, Local::now());
                 if !transitions.is_empty() {
                     self.record_transitions(&transitions);
                     mutations = true;
@@ -704,22 +727,12 @@ impl MainWindow {
         // and the sound path a keystroke at a time is written the same way
         self.flush_sound_path();
         // the startup intent waits for the window to be mapped, so the
-        // compositor lists it when the card asks to float and stay on top
-        // Ask the compositor about this window on the tick, not in the render
-        // path: the probe spawns `hyprctl`, the title bar redraws far more
-        // often than the answer changes, and a surface is only listed a beat
-        // after the frame that draws it. `None` (not listed yet, or no
-        // Hyprland) keeps the last answer rather than overwriting it.
-        if let Some(floating) = shell::probe_window_floating()
-            && self.floating != Some(floating)
-        {
-            self.floating = Some(floating);
-            // `cx.notify` marks the entity; `window.refresh` is what actually
-            // schedules a frame for an idle window. Without it the title bar
-            // kept the pre-map answer forever.
-            cx.notify();
-            window.refresh();
-        }
+        // compositor lists it when the card asks to float and stay on top.
+        // Nothing here asks the compositor whether this window floats: the
+        // only surface that draws on that answer is the zoom control, and it
+        // reads the kit's probe from the render path, where the kit caches it
+        // for two seconds — a per-tick `hyprctl` was four spawns a second for
+        // an answer no widget read.
         if self.pending_topmost && window.is_visible() {
             self.pending_topmost = false;
             // a saved mini opens the card, and the compositor's first frame
@@ -753,6 +766,14 @@ impl MainWindow {
             // the door answers a `status` poll from this, so the poll cannot
             // be late and cannot disagree with the file the edge wrote
             self.publish_status(&snapshot);
+            // the day's and the week's counts moved with the edge (a phase
+            // end, or a settings change) and a render path reads the cache
+            self.recount();
+        } else if shown_moved {
+            // the countdown moved and nothing else did: a poll must see the
+            // live remainder, not the one frozen at the last edge. Only that
+            // field moves — `updated_at` is the edge's stamp, not a heartbeat
+            self.publish_remaining(self.timer.remaining_seconds());
         }
         if mutations || shown_moved {
             cx.notify();
@@ -773,10 +794,10 @@ impl MainWindow {
     /// while a pass runs, `Paused mm:ss` while time sits on a clock the user
     /// actually stopped, nothing before the first start — an idle title
     /// invents no work, and a window that has only ever shown the launch
-    /// default has no paused session to claim. The chip shows the words only
-    /// while a pass runs (paused is not work, so nothing spins for it); the OS
-    /// title keeps the paused state for the glance from another window, which
-    /// is exactly when the card is not there to say it.
+    /// default has no paused session to claim. The chip shows its words only
+    /// while a pass runs (paused is not running work, so the chip drops); the
+    /// OS title keeps the paused state for the glance from another window,
+    /// which is exactly when the card is not there to say it.
     fn activity_word(&self) -> Option<String> {
         activity_word(
             self.timer.running(),
@@ -786,12 +807,28 @@ impl MainWindow {
         )
     }
 
-    /// Publishes the snapshot the door answers a `status` poll from. Called
-    /// on every edge, i.e. exactly when the state file is written, so a poll
-    /// and the file can never disagree.
+    /// Publishes the snapshot the door answers a `status` poll from. Called on
+    /// every edge, i.e. exactly when the state file is written, so a poll and
+    /// the file can never disagree; the running countdown's remainder is moved
+    /// into it between the edges by [`Self::publish_remaining`].
     fn publish_status(&self, snapshot: &crate::timer::Snapshot) {
         if let Ok(mut slot) = self.status.lock() {
             *slot = Some(crate::state::snapshot_value(snapshot));
+        }
+    }
+
+    /// Moves the running countdown's remainder into the published snapshot,
+    /// and nothing else: the slot otherwise holds the last edge whole, so
+    /// `updated_at` keeps saying when the state last moved. Warp Station
+    /// formats `remaining_seconds` verbatim, and a `status` poll between two
+    /// edges is the only way it can see the countdown run; republishing the
+    /// whole snapshot here would put a fresh `updated_at` on a state that had
+    /// not moved.
+    fn publish_remaining(&self, remaining: u32) {
+        if let Ok(mut slot) = self.status.lock()
+            && let Some(snapshot) = slot.as_mut()
+        {
+            snapshot["remaining_seconds"] = serde_json::Value::from(remaining);
         }
     }
 
@@ -827,10 +864,12 @@ impl MainWindow {
     }
 
     fn record_transitions(&mut self, transitions: &[Transition]) {
-        let now = Local::now();
         for transition in transitions {
+            // each row carries the instant its own phase ended, replayed by
+            // the timer: one `now` for the whole tick would overlap the rows
+            // of a suspend and date a pre-midnight phase to the wake-up day
             self.history
-                .record(transition.ended, now, transition.seconds);
+                .record(transition.ended, transition.ended_at, transition.seconds);
             if self.settings.desktop_notifications {
                 crate::notify::phase_ended(transition.ended, transition.next);
             }
@@ -1000,12 +1039,20 @@ impl MainWindow {
                     .items_center()
                     .justify_end()
                     .gap_1()
-                    // the running pass, stated at the window level: spinner and
-                    // word while a pass runs, nothing at idle or paused — the
-                    // OS title carries paused instead, since paused is not work
-                    // for a chip to spin over. The bar is one drag region, so
-                    // the chip occludes it and stops the press like the window
-                    // buttons beside it.
+                    // the running pass, stated at the window level: the word
+                    // while a pass runs, nothing at idle or paused — the OS
+                    // title carries paused instead, since paused is not work
+                    // for a chip to show. The word is the chip's whole face:
+                    // `motion::spinner` is `Animation::new(SPIN).repeat()` with
+                    // no frame cap, so a turning glyph beside it scheduled a
+                    // frame per refresh for the length of every session — while
+                    // this app's own rule is that the countdown steps with the
+                    // tick and "animation frames are for the phase-end bloom
+                    // alone". The cap exists in GPUI (`Animation::with_max_fps`)
+                    // but not in the kit helper, and 1 fps would stutter rather
+                    // than turn; the word is what carries the state anyway.
+                    // The bar is one drag region, so the chip occludes it and
+                    // stops the press like the window buttons beside it.
                     .when_some(
                         self.activity_word().filter(|_| self.timer.running()),
                         |row, label| {
@@ -1023,19 +1070,12 @@ impl MainWindow {
                                     .bg(theme::panel())
                                     .flex()
                                     .items_center()
-                                    .gap(px(7.))
                                     .text_size(px(theme::font_meta()))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::BEHIND)
                                     .when(SHOW_TOOLTIPS, |chip| {
                                         chip.tooltip(tooltip_text("The timer is running"))
                                     })
-                                    .child(motion::spinner(
-                                        "activity-spinner",
-                                        "icons/icon-spinner.svg",
-                                        px(theme::icon_tiny()),
-                                        theme::BEHIND,
-                                    ))
                                     .child(label),
                             )
                         },
@@ -1472,7 +1512,7 @@ mod tests {
             start + Duration::from_millis(250),
             wall + Duration::from_secs(26 * 60) + Duration::from_millis(250),
         );
-        let transitions = timer.advance(elapsed.as_secs());
+        let transitions = timer.advance(elapsed.as_secs(), Local::now());
         assert_eq!(transitions.len(), 1, "the phase end the sleep outlived");
         assert_eq!(transitions[0].ended, Phase::Work);
         assert_eq!(transitions[0].seconds, 1500);

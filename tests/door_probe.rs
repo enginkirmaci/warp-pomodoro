@@ -44,6 +44,17 @@ fn publish(timer: &Timer, status: &ipc::StatusSnapshot) {
     }
 }
 
+/// The window's between-edges publish: the running countdown's remainder moves
+/// in the slot, and nothing else does. This is [`MainWindow::publish_remaining`]
+/// at the wire's seam, without a window.
+fn publish_remaining(timer: &Timer, status: &ipc::StatusSnapshot) {
+    if let Ok(mut slot) = status.lock()
+        && let Some(value) = slot.as_mut()
+    {
+        value["remaining_seconds"] = serde_json::json!(timer.remaining_seconds());
+    }
+}
+
 /// A fake UI tick: owns the timer and answers each command with the snapshot,
 /// exactly like the window's tick does.
 fn fake_tick(
@@ -158,7 +169,8 @@ fn status_is_answered_without_waking_the_ui_tick() {
     );
 
     // once the tick has published an edge, the poll reads exactly that
-    let timer = Timer::new(&Settings::default());
+    let mut timer = Timer::new(&Settings::default());
+    timer.start();
     publish(&timer, &status);
     let began = std::time::Instant::now();
     let fresh: Value = client.request("status").expect("status answered");
@@ -168,6 +180,28 @@ fn status_is_answered_without_waking_the_ui_tick() {
         began.elapsed() < Duration::from_millis(200),
         "a published poll must answer from the slot: took {:?}",
         began.elapsed()
+    );
+
+    // The countdown running between two edges is exactly what made this slot
+    // stale: the poll used to answer the edge's 1500 for the whole phase, so
+    // Warp Station's live countdown never moved. A running timer moves the
+    // remainder in the slot, and the answer must follow it — while the edge's
+    // `updated_at` stays where it was, because the state file has not changed.
+    let edge_stamp = fresh["updated_at"].clone();
+    timer.advance(1, Local::now());
+    publish_remaining(&timer, &status);
+    let ticking: Value = client.request("status").expect("status answered");
+    assert_eq!(
+        ticking["remaining_seconds"], 1499,
+        "the poll between two edges reports the live countdown, not the edge's frozen one"
+    );
+    assert!(
+        ticking["remaining_seconds"].as_u64() < fresh["remaining_seconds"].as_u64(),
+        "a second of running time is a smaller remainder on the wire"
+    );
+    assert_eq!(
+        ticking["updated_at"], edge_stamp,
+        "the live remainder is not a state change: `updated_at` stays the edge's stamp"
     );
 
     drop(client);
