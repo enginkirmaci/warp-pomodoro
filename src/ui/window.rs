@@ -6,9 +6,9 @@
 //! snapshot and fires the phase-end notifications and chime. The ring asks for
 //! animation frames only while a phase-end bloom plays: the countdown itself
 //! steps once a second with the tick, so a running timer draws a frame a second
-//! instead of one per display refresh — and the titlebar's chip is words alone,
-//! because [`motion::spinner`] has no frame cap in this kit rev and a turning
-//! glyph would put the window back on the display's beat.
+//! instead of one per display refresh. The titlebar's chip is the one exception,
+//! and it is a capped one: its glyph turns on [`motion::spinner_at`] at
+//! [`CHIP_SPINNER_FPS`], twelve frames a second rather than the display's sixty.
 
 use chrono::Local;
 use gpui::prelude::*;
@@ -43,6 +43,15 @@ const TICK: Duration = Duration::from_millis(250);
 /// ordinary corrections (NTP, a person fixing the clock) are small or
 /// backwards; a suspend long enough to swallow a phase has seconds of gap.
 const SUSPEND_GAP: Duration = Duration::from_secs(2);
+
+/// The titlebar spinner's frame cap.
+///
+/// The glyph turns once per `motion::SPIN` (800 ms), so a frame advances 360°
+/// over that span. At 12 fps one frame is ~83 ms and the glyph moves ~37°,
+/// which still reads as a turn; at 1 fps it would jump 270° and read as a
+/// flicker. Twelve is the floor that keeps the turn legible while costing the
+/// window 12 repaints a second instead of the display's 60.
+const CHIP_SPINNER_FPS: f32 = 12.;
 
 pub(crate) const SHOW_TOOLTIPS: bool = true;
 
@@ -1039,20 +1048,16 @@ impl MainWindow {
                     .items_center()
                     .justify_end()
                     .gap_1()
-                    // the running pass, stated at the window level: the word
-                    // while a pass runs, nothing at idle or paused — the OS
-                    // title carries paused instead, since paused is not work
-                    // for a chip to show. The word is the chip's whole face:
-                    // `motion::spinner` is `Animation::new(SPIN).repeat()` with
-                    // no frame cap, so a turning glyph beside it scheduled a
-                    // frame per refresh for the length of every session — while
-                    // this app's own rule is that the countdown steps with the
-                    // tick and "animation frames are for the phase-end bloom
-                    // alone". The cap exists in GPUI (`Animation::with_max_fps`)
-                    // but not in the kit helper, and 1 fps would stutter rather
-                    // than turn; the word is what carries the state anyway.
-                    // The bar is one drag region, so the chip occludes it and
-                    // stops the press like the window buttons beside it.
+                    // the running pass, stated at the window level: spinner and
+                    // word while a pass runs, nothing at idle or paused — the
+                    // OS title carries paused instead, since paused is not work
+                    // for a chip to spin over. The glyph is capped at
+                    // `CHIP_SPINNER_FPS`: an uncapped `motion::spinner`
+                    // schedules a frame per display refresh for the whole
+                    // session, and this window's own budget is a frame a
+                    // second plus the phase-end bloom. The bar is one drag
+                    // region, so the chip occludes it and stops the press like
+                    // the window buttons beside it.
                     .when_some(
                         self.activity_word().filter(|_| self.timer.running()),
                         |row, label| {
@@ -1070,12 +1075,20 @@ impl MainWindow {
                                     .bg(theme::panel())
                                     .flex()
                                     .items_center()
+                                    .gap(px(7.))
                                     .text_size(px(theme::font_meta()))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::BEHIND)
                                     .when(SHOW_TOOLTIPS, |chip| {
                                         chip.tooltip(tooltip_text("The timer is running"))
                                     })
+                                    .child(motion::spinner_at(
+                                        "activity-spinner",
+                                        "icons/icon-spinner.svg",
+                                        px(theme::icon_tiny()),
+                                        theme::BEHIND,
+                                        Some(CHIP_SPINNER_FPS),
+                                    ))
                                     .child(label),
                             )
                         },

@@ -45,12 +45,14 @@ warp-pomodoro [--start] [--version|-V]
 - The countdown steps once a second with the tick, not at the display's rate;
   `cx.notify` fires only when the shown second, the phase or the cycle moves,
   and animation frames are for the phase-end bloom alone.
-- **The activity chip is words, not a spinner.** `motion::spinner` is
-  `Animation::new(SPIN).repeat()` with no frame cap, and this kit rev exposes
-  the cap only on GPUI's `Animation::with_max_fps`, not on the kit helper — a
-  turning glyph beside the chip's word scheduled a frame per display refresh
-  for the whole of every running phase, against the rule above. If the kit
-  grows a capped spinner, restoring the glyph is a one-line change.
+- **The activity chip's spinner is capped, and that is the only frame source
+  on this window besides the bloom.** `motion::spinner` is
+  `Animation::new(SPIN).repeat()` with no frame cap, which scheduled a frame
+  per display refresh for the whole of every running phase — against the rule
+  above. The kit has `motion::spinner_at` now, and the chip passes
+  `CHIP_SPINNER_FPS` (12): at 800 ms per turn a frame advances ~37°, which
+  still reads as a turn, while the display's 60 would be five times the cost
+  for no visible gain. Do not drop the cap to get a smoother glyph.
 - **The tick's clock is monotonic plus wall time** (`TickClock`): neither
   `Instant` nor the performance counter advances across a system suspend, so a
   wall delta beyond `SUSPEND_GAP` is sleep and is counted, while an NTP
