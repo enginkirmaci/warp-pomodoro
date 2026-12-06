@@ -10,7 +10,11 @@
 //!   float (so the layout cannot tile it) and then, when the pin is on, to
 //!   pin (visible on every workspace, above the tiled ones). The address comes
 //!   from `hyprctl -j clients` matched by this process id and window class, so
-//!   no other window is ever touched.
+//!   no other window is ever touched. On a Hyprland too old for the Lua
+//!   dispatchers, the classic `setfloating`/`settiled` take no target at all;
+//!   the fallback therefore reads `activewindow` and refuses unless the focused
+//!   window is the one this app asked about. A float that did not happen is
+//!   recoverable; a window the app floated by mistake is not.
 //! - **macOS / other compositors:** the intent is stored in the settings and
 //!   reported unsupported; the card still works, it just cannot stay above.
 //!
@@ -355,19 +359,51 @@ mod hyprland {
 
     /// Floats exactly this window, or returns it to the layout. The Hyprland
     /// builds here speak the Lua dispatchers (`hl.dsp.window.float`); a stock
-    /// build rejects that and the classic dispatcher takes over (it acts on
-    /// the focused window, which is this one whenever the user toggles from
-    /// the card).
+    /// build rejects that and the classic `setfloating`/`settiled` takes over.
+    /// Those take no target: they act on whatever is focused, so the fallback
+    /// reads `activewindow` and refuses unless the focused window is the one
+    /// asked for. Refusing costs a float that did not happen — recoverable and
+    /// visible — while acting on the wrong window floats a surface the caller
+    /// never named, which the user has no reason to connect to this app.
     fn set_float(address: &str, float: bool) -> bool {
         let action = if float { "set" } else { "unset" };
         let lua = format!(
             "hl.dispatch(hl.dsp.window.float({{ action = \"{action}\", window = \"address:{address}\" }}))"
         );
-        run_cmd(&["eval", &lua]).is_some() || {
-            tracing::debug!("Lua float dispatcher unavailable; trying the classic one");
-            let classic = if float { "setfloating" } else { "settiled" };
-            run_cmd(&["dispatch", classic]).is_some()
+        if run_cmd(&["eval", &lua]).is_some() {
+            return true;
         }
+        tracing::debug!("Lua float dispatcher unavailable; trying the classic one");
+        let Some(focused) = focused_address() else {
+            tracing::debug!("the focused window is unknown; refusing a classic float on {address}");
+            return false;
+        };
+        if focused != address {
+            tracing::debug!(
+                "the focused window is {focused}, not {address}; refusing a classic float that would move the wrong one"
+            );
+            return false;
+        }
+        let classic = if float { "setfloating" } else { "settiled" };
+        run_cmd(&["dispatch", classic]).is_some()
+    }
+
+    /// The focused window's address, from `hyprctl -j activewindow`. `None` when
+    /// `hyprctl` is missing or fails, when no window has focus (an empty
+    /// workspace answers `{}`), or when the answer carries no address — every
+    /// one of which means "not provably this window", and so no classic float.
+    fn focused_address() -> Option<String> {
+        let json = run_cmd(&["-j", "activewindow"])?;
+        active_address(&json)
+    }
+
+    /// The address inside one `activewindow` answer. Split out so the rule is a
+    /// value a test can read: an empty object and an addressless one are both
+    /// "no focused window", not an empty string to compare against.
+    fn active_address(json: &str) -> Option<String> {
+        let window: Value = serde_json::from_str(json).ok()?;
+        let address = window.get("address")?.as_str()?;
+        (!address.is_empty()).then(|| address.to_string())
     }
 
     fn toggle_pin(address: &str) -> bool {
@@ -411,6 +447,25 @@ mod hyprland {
         fn another_pid_is_not_this_window() {
             let json = r#"[{"pid": 1, "class": "warp-pomodoro", "address": "0xother", "floating": false, "pinned": false}]"#;
             assert_eq!(own_window(json), None);
+        }
+
+        #[test]
+        fn the_focused_address_is_read_only_when_there_is_a_window() {
+            assert_eq!(
+                active_address(r#"{"address": "0xabc", "class": "warp-pomodoro"}"#),
+                Some("0xabc".to_string())
+            );
+            assert_eq!(
+                active_address("{}"),
+                None,
+                "an empty workspace has no focused window to compare against"
+            );
+            assert_eq!(
+                active_address(r#"{"address": "", "class": "warp-pomodoro"}"#),
+                None,
+                "an empty address is not a window, and must not compare equal to anything"
+            );
+            assert_eq!(active_address("not json"), None);
         }
 
         #[test]

@@ -61,11 +61,25 @@ fn fake_tick(
     commands: mpsc::Receiver<DoorCommand>,
     status: ipc::StatusSnapshot,
 ) -> JoinHandle<Timer> {
-    std::thread::spawn(move || {
+    // The first publish happens before this call returns, so a test that
+    // starts the tick and then opens the door cannot lose the race with the
+    // client: `Door::start_in` publishes `ipc.port` before spawning its accept
+    // loop, and any `status` poll that beats the first publish reads the empty
+    // `{}` a fresh slot answers.
+    let ready = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let signal = ready.clone();
+    let handle = std::thread::spawn(move || {
         let mut timer = Timer::new(&Settings::default());
         // the app publishes on every edge; a fresh tick has one edge already
         // behind it (the launch snapshot), so publish before serving
         publish(&timer, &status);
+        {
+            let (lock, condvar) = &*signal;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+                condvar.notify_all();
+            }
+        }
         while let Ok(command) = commands.recv() {
             match command.kind {
                 CommandKind::Status => {}
@@ -85,7 +99,16 @@ fn fake_tick(
             ));
         }
         timer
-    })
+    });
+    // wait for the first publish, bounded so a broken tick fails the test
+    // rather than hanging it
+    let (lock, condvar) = &*ready;
+    if let Ok(done) = lock.lock() {
+        let _ = condvar.wait_timeout_while(done, std::time::Duration::from_secs(5), |published| {
+            !*published
+        });
+    }
+    handle
 }
 
 #[test]
@@ -214,8 +237,13 @@ fn status_start_and_pause_round_trip_through_the_ui_tick() {
     let dir = scratch_dir("roundtrip");
     let (sender, commands) = mpsc::channel();
     let status = status_slot();
-    let door = Door::start_in(dir.clone(), sender, status.clone()).expect("the door binds");
+    // The tick starts BEFORE the door. `Door::start_in` publishes `ipc.port`
+    // before it spawns its accept loop, so a client that connects the instant
+    // the port appears can beat the first publish and read the empty `{}` a
+    // fresh slot answers. Held here, one `status` read is enough to know the
+    // first snapshot landed; after that the ordering is the app's own.
     let tick = fake_tick(commands, status.clone());
+    let door = Door::start_in(dir.clone(), sender, status.clone()).expect("the door binds");
 
     let mut client = connect(&door);
     client.authenticate(door.token()).expect("auth accepted");
@@ -248,5 +276,115 @@ fn status_start_and_pause_round_trip_through_the_ui_tick() {
     // the fake tick ends with the last sender gone
     let _ = tick.join();
     assert!(ipc::read_endpoint_in(&dir).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Waits until the door can authenticate a connection again, i.e. until the
+/// connection dropped above has actually released its slot. Closing a socket
+/// is not the same event as the server thread leaving `serve_connection`, and
+/// with other probe tests running in parallel the freed slot can stay taken
+/// for a moment after its client is gone — so the retry is bounded by the
+/// door's own answer timeout rather than by a fixed sleep.
+fn wait_for_slot(door: &Door) -> Client {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(mut client) = Client::connect(door.port(), Duration::from_millis(200))
+            && client.authenticate(door.token()).is_ok()
+        {
+            return client;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the door took a released slot back within ten seconds"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The door's connection cap: sockets parked past `MAX_CONNECTIONS` are refused
+/// on the wire instead of each getting a thread that waits out the 60 s answer
+/// timeout. Without the cap this test would hang the door on the ninth
+/// connection and never answer at all.
+#[test]
+fn a_flood_of_connections_is_refused_rather_than_threaded() {
+    let dir = scratch_dir("flood");
+    let (sender, _commands) = mpsc::channel();
+    let status = status_slot();
+    let door = Door::start_in(dir.clone(), sender, status).expect("the door binds");
+
+    // Park exactly the cap's worth of authenticated-but-idle connections: each
+    // is one live slot, since a served connection holds its thread until the
+    // socket closes.
+    let mut parked = Vec::new();
+    for _ in 0..ipc::MAX_CONNECTIONS {
+        let mut client = connect(&door);
+        client.authenticate(door.token()).expect("auth accepted");
+        parked.push(client);
+    }
+
+    // The next connection is over the cap: it must be told so, promptly, and
+    // closed — not left waiting for a thread that will not come.
+    let began = std::time::Instant::now();
+    let mut over = connect(&door);
+    let answer = over
+        .request("ping")
+        .expect_err("a connection over the cap is refused, not served");
+    assert!(
+        answer.contains("busy") || answer.contains("closed"),
+        "the refusal names the reason or the close: {answer}"
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "a refusal is prompt, not a 60 s park: took {:?}",
+        began.elapsed()
+    );
+
+    // Releasing one slot lets the door serve again: the cap is a bound, not a
+    // one-way fuse. The freed slot is the server's to give back, so wait for it
+    // rather than assuming `drop` closed it in time.
+    parked.pop();
+    let mut after = wait_for_slot(&door);
+    let pong = after.request("ping").expect("a freed slot is served");
+    assert_eq!(pong["app"], "warp-pomodoro");
+
+    drop(after);
+    drop(parked);
+    drop(door);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `Door::drop` must wake a blocked `accept` and join, even with the connection
+/// cap saturated: the throwaway connect that wakes it can itself be refused,
+/// and a join that never returns would hang every clean shutdown. The door is
+/// dropped on a helper thread so a hang is a failed assert, not a hung suite.
+#[test]
+fn a_saturated_door_still_shuts_down_and_joins() {
+    let dir = scratch_dir("shutdown");
+    let (sender, _commands) = mpsc::channel();
+    let status = status_slot();
+    let door = Door::start_in(dir.clone(), sender, status).expect("the door binds");
+
+    // fill every slot with a connection that authenticates and then sits idle
+    let mut parked = Vec::new();
+    for _ in 0..ipc::MAX_CONNECTIONS {
+        let mut client = connect(&door);
+        client.authenticate(door.token()).expect("auth accepted");
+        parked.push(client);
+    }
+
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(door);
+        let _ = done.send(());
+    });
+    finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a saturated door still wakes its accept and joins");
+
+    drop(parked);
+    assert!(
+        ipc::read_endpoint_in(&dir).is_none(),
+        "the endpoint is unpublished on the way out"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
