@@ -12,10 +12,10 @@ publish = false
 
 [dependencies]
 # kit line: pinned by tag, patched to kits/ by warp-suite's local build
-warpui-kit-core = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.187", package = "warpui-kit-core" }
-warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.187", package = "warpui-kit-platform" }
+warpui-kit-core = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.189", package = "warpui-kit-core" }
+warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.189", package = "warpui-kit-platform" }
 # the About screen's license card renders the GPL as read-only markdown
-warpui-kit-markdown = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.187", package = "warpui-kit-markdown" }
+warpui-kit-markdown = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.189", package = "warpui-kit-markdown" }
 
 # the gpui stack, pinned here because the app builds standalone
 gpui = { package = "gpui-pre", version = "=0.3.11" }
@@ -41,7 +41,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 gpui-kit = { version = "0.9", features = ["test-support"] }
 
 [build-dependencies]
-warpui-kit-build = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.187", package = "warpui-kit-build" }
+warpui-kit-build = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.189", package = "warpui-kit-build" }
 
 # WinRT toasts on Windows (Action Center): the crate wraps Windows.UI.Notifications
 # and falls back to PowerShell's whitelisted AppUserModelID, so toasts appear
@@ -49,12 +49,12 @@ warpui-kit-build = { git = "https://github.com/enginkirmaci/warp-suite", tag = "
 # same module, so the dependency stays behind cfg(windows).
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.7"
-# the mini card's real topmost (`SetWindowPos`), its caption move
-# (`DefWindowProcW`/`ReleaseCapture`) and the alert chime (`PlaySoundW`): all
-# live behind this one crate, so the Linux build pays nothing for them
+# the mini card's real topmost (`SetWindowPos`) and its caption move
+# (`DefWindowProcW`/`ReleaseCapture`): both live behind this one crate, so the
+# Linux build pays nothing for them. The alert chime's `PlaySoundW` moved to
+# `warpui-kit-platform::alert` with the rest of the player.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
-    "Win32_Media_Audio",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
