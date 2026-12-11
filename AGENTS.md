@@ -42,6 +42,12 @@ warp-pomodoro [--start] [--version|-V]
   second.
 - The card's face is a drag surface, not a `WindowControlArea::Drag` — that
   would hand a double click to the OS maximize instead of the expand.
+- **The Windows drag is the app's own `SetWindowPos` loop, never the OS caption
+  move.** `DefWindowProcW` with `WM_NCLBUTTONDOWN`/`HTCAPTION` runs a modal
+  move loop on the UI thread, which parks the run loop for the length of the
+  drag: no tick, no repaint, and the countdown visibly stops until the button is
+  released. The card records the pointer and its corner at the press and moves
+  on every mouse move instead; Linux and macOS keep the compositor's own move.
 - The countdown steps once a second with the tick, not at the display's rate;
   `cx.notify` fires only when the shown second, the phase or the cycle moves,
   and animation frames are for the phase-end bloom alone.

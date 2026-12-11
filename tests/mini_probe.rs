@@ -33,6 +33,11 @@ fn settings_value(home: &std::path::Path) -> serde_json::Value {
     .unwrap()
 }
 
+fn state_value(home: &std::path::Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(home.join(".warp/pomodoro/state.json")).unwrap())
+        .unwrap()
+}
+
 fn click(cx: &mut VisualTestContext, selector: &'static str) {
     let bounds = cx
         .debug_bounds(selector)
@@ -126,6 +131,7 @@ fn the_mini_card_collapses_expands_and_remembers_the_mode(cx: &mut TestAppContex
 
     // the card's own Start runs the clock; its expand returns to the dashboard
     click(cx, "mini-toggle");
+    assert_eq!(state_value(home)["running"], true, "Start runs the clock");
     assert!(
         cx.debug_bounds("mini-toggle").is_some(),
         "the toggle stays put while the clock runs"

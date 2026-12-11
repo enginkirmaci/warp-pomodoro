@@ -71,29 +71,41 @@ impl MainWindow {
             )
             .on_mouse_move(
                 cx.listener(|this, event: &gpui::MouseMoveEvent, window, _| {
-                    let Some(start) = this.card_press else {
-                        return;
-                    };
-                    // a missed mouse-up (the OS move loop swallowed it) must
-                    // not turn a later hover into a drag
+                    // a move without the button held is not a drag: drop
+                    // whatever a missed release left behind, so a later hover
+                    // never moves the card
                     if event.pressed_button != Some(MouseButton::Left) {
                         this.card_press = None;
+                        crate::drag::end();
                         return;
                     }
+                    let Some(start) = this.card_press else {
+                        // the press already became a drag: Windows moves the
+                        // window itself and needs each step, the compositor
+                        // has the pointer everywhere else
+                        crate::drag::update(window);
+                        return;
+                    };
                     let dx = f32::from(event.position.x - start.x);
                     let dy = f32::from(event.position.y - start.y);
                     if dx * dx + dy * dy < DRAG_START_DISTANCE * DRAG_START_DISTANCE {
                         return;
                     }
                     this.card_press = None;
-                    crate::drag::start(window);
+                    crate::drag::begin(window);
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.card_press = None),
+                cx.listener(|this, _, _, _| {
+                    this.card_press = None;
+                    crate::drag::end();
+                }),
             )
-            .on_mouse_down_out(cx.listener(|this, _, _, _| this.card_press = None))
+            .on_mouse_down_out(cx.listener(|this, _, _, _| {
+                this.card_press = None;
+                crate::drag::end();
+            }))
             .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                 if event.click_count() >= 2 {
                     this.set_mode(WindowMode::Full, window, cx);
