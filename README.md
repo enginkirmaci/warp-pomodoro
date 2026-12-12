@@ -10,6 +10,8 @@ GPUI.
 The install bundle, the per-app release assets and the app table are in
 [warp-suite's README](https://github.com/enginkirmaci/warp-suite#the-suite).
 
+![Warp Pomodoro: the countdown ring in the middle of a work session](docs/screenshots/timer.png)
+
 ## Run
 
 ```sh
@@ -36,6 +38,9 @@ needs the usual Wayland/Vulkan development packages.
   drags the window and a double click expands it.
 - **History** shows today's sessions and the seven-day summary as one bar row
   per day. Completed sessions are logged, capped at the last 500 work sessions.
+
+![Warp Pomodoro: today's sessions and the seven-day summary](docs/screenshots/history.png)
+
 - **A live Warp Station page**: while the app runs it publishes a
   token-authenticated door, so Station's Pomodoro section reads the live state
   and drives Start/Pause/Reset. Station falls back to the state file when this
