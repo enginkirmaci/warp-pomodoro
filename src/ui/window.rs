@@ -1405,8 +1405,10 @@ impl Render for MainWindow {
 /// reaped on a thread instead of being left as a zombie. Windows gets
 /// `CREATE_NO_WINDOW` so a debug-build GUI binary leaves no console behind.
 pub(crate) fn launch_sibling(binary: &'static str) {
-    let Some(path) = warpui_kit_platform::sibling::binary(binary) else {
-        tracing::warn!("{binary} is not installed next to this app or on PATH");
+    let Some(path) = warpui_kit_platform::sibling::launch_path(binary) else {
+        tracing::warn!(
+            "{binary} is not registered; run the suite installer or `warp-suite register`"
+        );
         return;
     };
     let mut command = std::process::Command::new(path);
