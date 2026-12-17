@@ -110,7 +110,7 @@ fn main() {
             // dragged smaller than the design it draws.
             let (min_w, min_h) = min_window_size();
             let min_size = size(px(min_w), px(min_h));
-            let _ = gpui_kit::open_window(
+            gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(min_size),
@@ -126,7 +126,8 @@ fn main() {
                 },
                 cx,
                 move |window, cx| cx.new(|cx| MainWindow::new(launch, window, cx)),
-            );
+            )
+            .detach_and_log_err(cx);
             cx.activate(true);
         });
 }
