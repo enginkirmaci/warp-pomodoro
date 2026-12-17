@@ -38,7 +38,7 @@ fn main() {
         return;
     }
     // A second launch forwards `focus` to the live instance and exits before
-    // any migration or logging runs; a stale endpoint simply fails to connect.
+    // logging runs; a stale endpoint simply fails to connect.
     if ipc::try_forward() {
         return;
     }

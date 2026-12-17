@@ -127,19 +127,6 @@ fn an_unknown_key_reads_and_is_carried_instead_of_failing_the_document() {
         serde_json::from_str(r#"{"work_minutes":30,"unknown_key":1}"#).expect("a tolerant read");
     assert_eq!(parsed.work_minutes, 30);
 
-    // a pre-versioning file is imported once: the keys this build knows come
-    // over, and the importer's rewrite drops the one it does not translate
-    write_raw(r#"{"work_minutes":30,"unknown_key":1}"#);
-    let settings = Settings::load();
-    assert_eq!(settings.work_minutes, 30);
-    let saved = read_json();
-    assert_eq!(saved["schema_version"], 1);
-    assert_eq!(saved["work_minutes"], 30);
-    assert!(
-        saved.get("unknown_key").is_none(),
-        "the importer drops the legacy key: {saved}"
-    );
-
     // a versioned file a newer build wrote keeps its extra key through a save
     write_raw(r#"{"schema_version":1,"work_minutes":30,"unknown_key":1}"#);
     let mut settings = Settings::load();
@@ -152,19 +139,22 @@ fn an_unknown_key_reads_and_is_carried_instead_of_failing_the_document() {
 }
 
 #[test]
-fn a_pre_versioning_file_is_imported_once() {
+fn a_pre_versioning_file_reads_defaults_and_is_left_untouched() {
     let _guard = hold();
     scratch_home();
     reset_file();
-    write_raw(r#"{"work_minutes":40,"long_break_every":3}"#);
-    let settings = Settings::load();
-    assert_eq!(settings.work_minutes, 40);
-    assert_eq!(settings.long_break_every, 3);
-    let saved = read_json();
-    assert_eq!(saved["schema_version"], 1);
-    assert_eq!(saved["work_minutes"], 40);
-    // the second read is the live store, not the importer
-    assert_eq!(Settings::load(), settings);
+    let body = r#"{"work_minutes":40,"long_break_every":3}"#;
+    write_raw(body);
+    assert_eq!(
+        Settings::load(),
+        Settings::default(),
+        "a file from before schema_version runs on the defaults"
+    );
+    assert_eq!(
+        std::fs::read_to_string(settings_file()).unwrap(),
+        body,
+        "the unsupported file is left as it was"
+    );
 }
 
 #[test]

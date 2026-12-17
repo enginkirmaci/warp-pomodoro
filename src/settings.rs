@@ -137,27 +137,16 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Reads the settings. A missing file is the defaults; a pre-versioning
-    /// file is imported once and rewritten with the version, and a file this
-    /// build cannot read (a newer schema, corrupt JSON) leaves the file alone
-    /// and runs on the defaults. A key this build does not know is not an
-    /// error: it is carried through the next save.
+    /// Reads the settings. A missing file is the defaults; a file this build
+    /// cannot read (a newer schema, a pre-versioning or older document,
+    /// corrupt JSON) is logged and left alone, and the app runs on the
+    /// defaults. A key this build does not know is not an error: it is
+    /// carried through the next save.
     pub fn load() -> Self {
         let path = AppPaths::settings_file();
         let store = Store::<Settings>::new(path.clone()).preserving_unknown();
         match store.load() {
             Ok(settings) => settings.normalized(),
-            Err(err) if err.needs_import() => {
-                let imported = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
-                    .unwrap_or_default();
-                let settings = imported.normalized();
-                if let Err(err) = store.save(&settings) {
-                    tracing::warn!("could not write the imported settings: {err}");
-                }
-                settings
-            }
             Err(err) => {
                 tracing::warn!("could not read {}: {err}; using defaults", path.display());
                 Self::default()
@@ -379,9 +368,9 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_unknown_key_reads_as_defaults_instead_of_failing() {
-        // a pre-versioning file is the importer's input: the keys this build
-        // knows are read, the rest are dropped rather than failing the read
+    fn an_unknown_key_reads_as_defaults_instead_of_failing() {
+        // the keys this build knows are read, the rest are ignored rather
+        // than failing the read
         let text = r#"{"window": {"mode": "mini"}}"#;
         let settings: Settings = serde_json::from_str(text).expect("a tolerant read");
         assert_eq!(settings, Settings::default());

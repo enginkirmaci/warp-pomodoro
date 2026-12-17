@@ -73,38 +73,20 @@ pub struct History {
 }
 
 impl History {
-    /// Reads the log. A missing file is empty history; a pre-versioning file
-    /// is imported once and rewritten with the version (exactly as the
-    /// settings importer does — the first `save` after an import would
-    /// otherwise drop every session the old file holds); a file this build
-    /// cannot read (a newer schema, corrupt JSON) is logged and treated as
-    /// empty, so the timer keeps working and only the counts lose their past.
+    /// Reads the log. A missing file is empty history; a file this build
+    /// cannot read (a newer schema, a pre-versioning or older document,
+    /// corrupt JSON) is logged and left alone and treated as empty, so the
+    /// timer keeps working and only the counts lose their past.
     pub fn load() -> Self {
         Self::load_from(AppPaths::history_file())
     }
 
-    /// The importer's seam and `load`'s body: the same document at `path`.
+    /// The test seam and `load`'s body: the same document at `path`.
     fn load_from(path: std::path::PathBuf) -> Self {
         let store = Store::<History>::new(path.clone());
         match store.load() {
             Ok(mut history) => {
                 history.trim();
-                history
-            }
-            Err(err) if err.needs_import() => {
-                // the pre-versioning shape is the same `sessions` object
-                // without the version key, and `#[serde(default)]` reads it
-                // as-is; a file the type cannot read at all imports as empty,
-                // which is what the settings importer does too
-                let imported = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|text| serde_json::from_str::<History>(&text).ok())
-                    .unwrap_or_default();
-                let mut history = imported;
-                history.trim();
-                if let Err(err) = store.save(&history) {
-                    tracing::warn!("could not write the imported history: {err}");
-                }
                 history
             }
             Err(err) => {
@@ -228,8 +210,8 @@ mod tests {
     }
 
     #[test]
-    fn a_pre_versioning_file_is_imported_once_and_rewritten_with_the_version() {
-        let path = temp_file("import");
+    fn a_pre_versioning_file_reads_empty_and_is_left_untouched() {
+        let path = temp_file("pre-versioning");
         // the old shape: the sessions array without a schema_version
         let old = serde_json::json!({
             "sessions": [
@@ -237,17 +219,19 @@ mod tests {
                  "ended_at": "2026-11-15T09:25:00+03:00", "seconds": 1500}
             ]
         });
-        std::fs::write(&path, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+        let body = serde_json::to_string_pretty(&old).unwrap();
+        std::fs::write(&path, &body).unwrap();
 
         let history = History::load_from(path.clone());
-        assert_eq!(history.sessions.len(), 1, "the old sessions are imported");
-        assert_eq!(history.sessions[0].kind, Phase::Work);
-
-        // the import rewrote the document with the version this build writes
-        let saved: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved["schema_version"], 1);
-        assert_eq!(saved["sessions"].as_array().unwrap().len(), 1);
+        assert!(
+            history.sessions.is_empty(),
+            "a file from before schema_version runs as empty history"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            body,
+            "the unsupported file is left as it was"
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
