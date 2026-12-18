@@ -1,6 +1,7 @@
 # Build and packaging facts read by the app's own build and release tooling.
 [app]
 package = "warp-pomodoro"
+display_name = "Warp Pomodoro"
 icon_prefix = "warppomodoro"
 scalable_svg = "packaging/linux/icons/warppomodoro.svg"
 notes = """

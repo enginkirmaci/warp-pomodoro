@@ -1407,7 +1407,7 @@ impl Render for MainWindow {
 pub(crate) fn launch_sibling(binary: &'static str) {
     let Some(path) = warpui_kit_platform::sibling::launch_path(binary) else {
         tracing::warn!(
-            "{binary} is not registered; run the suite installer or `warp-suite register`"
+            "{binary} is not registered; run the suite installer or `warp-installer register`"
         );
         return;
     };
