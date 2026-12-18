@@ -7795,7 +7795,7 @@ dependencies = [
 
 [[package]]
 name = "warp-pomodoro"
-version = "0.2.46"
+version = "0.2.47"
 dependencies = [
  "anyhow",
  "chrono",
