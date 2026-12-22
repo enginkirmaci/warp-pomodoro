@@ -1031,13 +1031,14 @@ impl MainWindow {
                             .child(shell::wordmark(about::AppId::Pomodoro)),
                     )
                     .child(shell::bar_separator())
-                    // the family link sits with the brand in suite order, not
+                    // the family row sits with the brand in suite order, not
                     // inside the window cluster: it is not a window action
-                    .child(shell::app_links().child(shell::app_link(
-                        "pomodoro-launch-station",
-                        about::AppId::Station,
-                        "Open Warp Station",
-                    ))),
+                    .child(shell::family_links_with(
+                        about::AppId::Pomodoro,
+                        SHOW_TOOLTIPS,
+                        |_| true,
+                        |id, _, _, _| launch_sibling(about::app(id).binary),
+                    )),
             )
             .child(div().flex_1())
             .child(

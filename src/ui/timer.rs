@@ -76,11 +76,7 @@ impl MainWindow {
                     .size(px(theme::scaled(theme::CYCLE_DOT)))
                     .rounded_full()
                     .when(filled, |dot| dot.bg(theme::accent()))
-                    .when(!filled, |dot| {
-                        dot.bg(theme::raised())
-                            .border_1()
-                            .border_color(theme::hairline())
-                    }),
+                    .when(!filled, |dot| dot.bg(theme::line_strong())),
             );
         }
 

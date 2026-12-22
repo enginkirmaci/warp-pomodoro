@@ -23,8 +23,8 @@ pub const TITLEBAR_H: f32 = warpui_kit_core::shell::TITLE_BAR_HEIGHT;
 /// metric so a text-size change still moves it.
 pub const TIMER_DISPLAY: f32 = 64.;
 /// A cycle dot's diameter and the gap between dots.
-pub const CYCLE_DOT: f32 = 9.;
-pub const CYCLE_DOT_GAP: f32 = 7.;
+pub const CYCLE_DOT: f32 = 8.;
+pub const CYCLE_DOT_GAP: f32 = 6.;
 /// The countdown ring around the clock, and the arc's thickness.
 pub const RING_SIZE: f32 = 300.;
 pub const RING_THICKNESS: f32 = 10.;
