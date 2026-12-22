@@ -106,7 +106,7 @@ fn session_row(session: &Session) -> AnyElement {
         .gap_3()
         .px_3()
         .py_2()
-        .rounded(px(6.))
+        .rounded(px(8.))
         .bg(theme::panel())
         .border_1()
         .border_color(theme::hairline())

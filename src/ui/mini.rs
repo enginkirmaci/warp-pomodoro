@@ -40,7 +40,7 @@ impl MainWindow {
         let next = self.timer.next_phase();
         let ring = self.ring_state(Instant::now());
         let ink = gpui::Hsla::from(theme::accent());
-        let track = gpui::Hsla::from(theme::raised());
+        let track = gpui::Hsla::from(theme::well());
         let (pinned, refused) = pin_state(self.settings.always_on_top, self.topmost_taken);
 
         let phase_line = SharedString::from(format!("{} · {}/{}", phase.label(), completed, every));

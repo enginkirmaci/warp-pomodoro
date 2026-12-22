@@ -86,7 +86,7 @@ impl MainWindow {
 
         let ring = self.ring_state(std::time::Instant::now());
         let ink = gpui::Hsla::from(theme::accent());
-        let track = gpui::Hsla::from(theme::raised());
+        let track = gpui::Hsla::from(theme::well());
         let ring_size = theme::scaled(theme::RING_SIZE);
 
         shell::detail_pane()

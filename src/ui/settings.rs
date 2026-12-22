@@ -274,7 +274,7 @@ impl MainWindow {
             "settings-sound-path",
             &self.sound_path.read(cx).focus_handle(cx),
             window,
-            warpui_kit_core::field::title_height(),
+            warpui_kit_core::shell::field_height(),
         )
         .child(warpui_kit_core::field::mono_input(&self.sound_path));
         let test = warpui_kit_core::controls::button(
@@ -333,13 +333,13 @@ impl MainWindow {
         };
         let less = step_button(
             SharedString::from(format!("{prefix}-minus")),
-            "−",
+            "icons/icon-minus.svg",
             "Less",
             cx.listener(move |this, _, _, cx| this.bump(field, -1, cx)),
         );
         let more = step_button(
             SharedString::from(format!("{prefix}-plus")),
-            "+",
+            "icons/icon-plus.svg",
             "More",
             cx.listener(move |this, _, _, cx| this.bump(field, 1, cx)),
         );
@@ -404,7 +404,7 @@ impl MainWindow {
 /// role, its label and a debug selector a probe can click.
 fn step_button(
     id: SharedString,
-    glyph: &'static str,
+    icon_path: &'static str,
     label: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -426,7 +426,11 @@ fn step_button(
         .text_size(px(theme::font_meta()))
         .text_color(theme::text())
         .on_click(on_click)
-        .child(glyph)
+        .child(crate::ui::icon(
+            icon_path,
+            px(theme::icon_small()),
+            theme::text(),
+        ))
         .into_any_element()
 }
 
